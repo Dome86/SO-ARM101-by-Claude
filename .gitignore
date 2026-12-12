@@ -4,7 +4,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .DS_Store
-# lokale Einstellungen und Laufzeitdaten (Kamera-Kalibrierung, Testbilder, Agent-Arbeitsordner)
+# local settings and runtime data (camera calibration, test images, agent working directory)
 config.toml
 data/
 calibration/

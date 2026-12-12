@@ -1,7 +1,7 @@
 [project]
 name = "so101-claude-agent"
 version = "0.1.0"
-description = "Claude steuert einen SO-101-Roboterarm per Texteingabe - in der Simulation und am echten Arm."
+description = "Claude controls an SO-101 robot arm from typed instructions - in simulation and on the real arm."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

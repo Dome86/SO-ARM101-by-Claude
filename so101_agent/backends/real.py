@@ -46,8 +46,8 @@ class Camera:
         self._cap = cv2.VideoCapture(self.index)
         if not self._cap.isOpened():
             raise RuntimeError(
-                f"Kamera '{self.name}' (Index {self.index}) lässt sich nicht öffnen. "
-                "Prüfe den Index mit `python -m so101_agent cameras` und die Kamera-Freigabe in den macOS-Systemeinstellungen."
+                f"Camera '{self.name}' (index {self.index}) cannot be opened. "
+                "Check the index with `python -m so101_agent cameras` and the camera permission in the macOS System Settings."
             )
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._size[0])
         self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._size[1])
@@ -73,7 +73,7 @@ class Camera:
                 if self._frame is not None and time.monotonic() - self._stamp < 1.0:
                     return self._frame.copy()
             time.sleep(0.02)
-        raise RuntimeError(f"Kamera '{self.name}' liefert kein Bild.")
+        raise RuntimeError(f"Camera '{self.name}' is not delivering images.")
 
     def stop(self) -> None:
         self._running = False
@@ -106,8 +106,8 @@ class RealBackend(Backend):
         cal = self.robot.calibration
         if not cal:
             raise RuntimeError(
-                f"Keine Kalibrierung für den Arm '{self.robot_id}' gefunden ({self.robot.calibration_fpath}). "
-                "Bitte zuerst mit `lerobot-calibrate` kalibrieren."
+                f"No calibration found for the arm '{self.robot_id}' ({self.robot.calibration_fpath}). "
+                "Please calibrate it with `lerobot-calibrate` first."
             )
         self._setup_conversion(cal)
 
@@ -118,7 +118,7 @@ class RealBackend(Backend):
             self.bus.disable_torque()
         self._torque = False
         if not self.bus.is_calibrated:
-            log.warning("Die Kalibrierung in den Servos weicht von der Kalibrierdatei ab - Winkel können falsch sein. Bitte `lerobot-calibrate` erneut ausführen.")
+            log.warning("The calibration stored in the servos differs from the calibration file - angles may be wrong. Please run `lerobot-calibrate` again.")
         for cam in self._cameras.values():
             cam.start()
         self._twin.connect()
@@ -187,7 +187,7 @@ class RealBackend(Backend):
             with self._io:
                 self.bus.write("Torque_Limit", "gripper", value, normalize=False)
         except Exception as e:  # noqa: BLE001 - a failed force limit must not crash the task
-            log.warning("Greifkraft konnte nicht gesetzt werden: %s", e)
+            log.warning("Could not set the gripper force: %s", e)
 
     def read_health(self) -> dict:
         if time.monotonic() - self._health_at < 2.0:

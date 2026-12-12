@@ -72,7 +72,7 @@ def _bin(name: str, x: float, y: float, inner: float = 0.10, height: float = 0.0
 
 SCENES: dict[str, dict] = {
     "cubes": {
-        "title": "Vier Würfel und eine Kiste",
+        "title": "Four cubes and a bin",
         "objects": lambda: (
             _cube("cube_red", "red", 0.24, 0.06, yaw=0)
             + _cube("cube_green", "green", 0.30, -0.04, yaw=0.4)
@@ -82,7 +82,7 @@ SCENES: dict[str, dict] = {
         ),
     },
     "sort": {
-        "title": "Würfel sortieren (zwei Kisten)",
+        "title": "Sort cubes (two bins)",
         "objects": lambda: (
             _cube("cube_red", "red", 0.22, 0.03, size=0.024)
             + _cube("cube_red2", "red", 0.31, -0.05, size=0.024, yaw=0.5)
@@ -92,7 +92,7 @@ SCENES: dict[str, dict] = {
             + _bin("bin_right", 0.18, -0.20, rgba="0.80 0.78 0.70 1")
         ),
     },
-    "empty": {"title": "Leerer Tisch", "objects": lambda: ""},
+    "empty": {"title": "Empty table", "objects": lambda: ""},
 }
 
 

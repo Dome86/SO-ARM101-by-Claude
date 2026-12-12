@@ -57,9 +57,9 @@ class AgentSession:
     # ------------------------------------------------------------------ public
     def start_task(self, prompt: str, model: str, effort: str) -> None:
         if self.running:
-            raise RuntimeError("Es läuft bereits eine Aufgabe.")
+            raise RuntimeError("A task is already running.")
         if self.robot.stop_event.is_set():
-            raise RuntimeError("STOP ist aktiv. Bitte zuerst freigeben.")
+            raise RuntimeError("STOP is active. Release it first.")
         self.running = True
         self.emit({"type": "user", "text": prompt})
         self.emit({"type": "status", "running": True})
@@ -143,13 +143,13 @@ class AgentSession:
         started, moving0 = time.monotonic(), self.robot.moving_time
         try:
             if self._client is None or self._client_key != (model, effort):
-                self.emit({"type": "info", "text": f"Verbinde mit Claude ({model}, Effort {effort}) …"})
+                self.emit({"type": "info", "text": f"Connecting to Claude ({model}, effort {effort}) …"})
                 await self._connect(model, effort)
             await self._client.query(prompt)
             async for msg in self._client.receive_response():
                 if isinstance(msg, AssistantMessage):
                     if msg.error:
-                        self.emit({"type": "error", "text": f"Claude meldet einen Fehler: {msg.error}"})
+                        self.emit({"type": "error", "text": f"Claude reported an error: {msg.error}"})
                     for block in msg.content:
                         if isinstance(block, TextBlock) and block.text.strip():
                             self.emit({"type": "text", "text": block.text})
@@ -189,5 +189,5 @@ def _explain(e: Exception) -> str:
     text = f"{type(e).__name__}: {e}"
     low = text.lower()
     if "login" in low or "auth" in low or "api key" in low or "401" in low:
-        text += " – Claude ist nicht angemeldet. Im Terminal `claude` starten und `/login` ausführen (oder ANTHROPIC_API_KEY setzen)."
+        text += " – Claude is not signed in. Run `claude` in a terminal and enter `/login` (or set ANTHROPIC_API_KEY)."
     return text

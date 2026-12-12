@@ -1,142 +1,142 @@
 # SO-101 · Claude
 
-Eine kleine Web-App, mit der Claude einen **SO-101-Roboterarm** steuert: Du tippst eine Aufgabe in normaler Sprache
-(„Lege den roten Würfel in die Kiste“), Claude schaut durch die Kameras, plant, bewegt den Arm und prüft das Ergebnis.
-Es ist kein Training und keine Datensammlung nötig.
+A small web app that lets Claude control an **SO-101 robot arm**: you type a task in plain language
+(“Put the red cube in the bin”), Claude looks through the cameras, plans, moves the arm and checks the result.
+No training and no data collection are needed.
 
-Die App läuft in zwei Modi mit **identischer Schnittstelle**:
+The app runs in two modes with an **identical interface**:
 
-- **Simulation** – Physiksimulation des SO-101 (MuJoCo) mit Würfeln, Kisten und drei Kameras. Zum gefahrlosen Ausprobieren.
-- **Echter Arm** – der SO-101-Follower über LeRobot, mit deinen eigenen Kameras.
+- **Simulation** – a physics simulation of the SO-101 (MuJoCo) with cubes, bins and three cameras. For trying things out safely.
+- **Real arm** – the SO-101 follower through LeRobot, with your own cameras.
 
-Vorbild ist das Video [„Can Agent Control a Real Robot Arm?“](https://www.youtube.com/watch?v=qL5PtLVhsEk) von Nikodem Bartnik.
+It is modelled on the video [“Can Agent Control a Real Robot Arm?”](https://www.youtube.com/watch?v=qL5PtLVhsEk) by Nikodem Bartnik.
 
-> **Stand:** Die Simulation ist vollständig getestet (inklusive echter Claude-Läufe). Der Treiber für den echten Arm ist
-> geschrieben, aber **noch nicht an Hardware erprobt**. Bitte die [Checkliste für den ersten Start](#erster-start-am-echten-arm) befolgen.
+> **Status:** The simulation is fully tested (including real Claude runs). The driver for the real arm is
+> written but **not yet tried on hardware**. Please follow the [checklist for the first start](#first-start-on-the-real-arm).
 
-## Schnellstart (Simulation)
+## Quick start (simulation)
 
-Voraussetzungen: Python ≥ 3.11 und eine Claude-Anmeldung (siehe [Claude-Zugang](#claude-zugang)).
+Requirements: Python ≥ 3.11 and a Claude login (see [Claude access](#claude-access)).
 
 ```bash
 git clone https://github.com/Dome86/so101-claude-agent.git
 cd so101-claude-agent
 
-# am einfachsten in der vorhandenen LeRobot-Umgebung:
+# easiest in your existing LeRobot environment:
 conda activate lerobot
 pip install -e .
 
 python -m so101_agent --sim
 ```
 
-Dann <http://127.0.0.1:8101> öffnen, **Motoren an** drücken und eine Aufgabe eintippen.
+Then open <http://127.0.0.1:8101>, press **Motors on** and type a task.
 
-Ohne LeRobot-Umgebung (nur Simulation): `python -m venv .venv && source .venv/bin/activate && pip install -e .`
+Without a LeRobot environment (simulation only): `python -m venv .venv && source .venv/bin/activate && pip install -e .`
 
-## Die Oberfläche
+## The interface
 
-| Bereich | Funktion |
+| Area | What it does |
 |---|---|
-| **STOP** (oder `Esc`) | Bricht die Bewegung sofort ab und unterbricht Claude. Der Arm hält seine Position. Weiter geht es erst nach „STOP freigeben“. |
-| Kamerabilder | Live-Bilder aller Kameras, optional mit Tisch-Koordinatengitter. Am echten Arm zusätzlich der „digitale Zwilling“. |
-| Motoren an/aus | Schaltet das Drehmoment. „Aus“ fährt vorher in die Ruheposition. |
-| Home / Ruheposition | Arm zurückklappen (freie Sicht auf den Tisch) bzw. parken. |
-| Verlauf | Alles, was Claude denkt, sagt und tut: Werkzeugaufrufe, selbst geschriebener Code, Kamerabilder, Fehler. Am Ende Dauer, Bewegungszeit und Kosten. |
-| Modell / Effort | Welches Claude-Modell arbeitet und wie gründlich es nachdenkt. `medium` ist ein guter Start; `high` denkt deutlich länger. |
+| **STOP** (or `Esc`) | Aborts the motion immediately and interrupts Claude. The arm holds its position. Nothing moves again until you press “Release STOP”. |
+| Camera views | Live images from all cameras, optionally with the table coordinate grid. On the real arm also the “digital twin”. |
+| Motors on/off | Switches the torque. “Off” moves the arm to the rest position first. |
+| Home / Rest position | Folds the arm back (clear view of the table) or parks it. |
+| Log | Everything Claude thinks, says and does: tool calls, the code it writes, camera images, errors. At the end: duration, time spent moving and cost. |
+| Model / Effort | Which Claude model does the work and how thoroughly it thinks. `medium` is a good start; `high` thinks considerably longer. |
 
-## Claude-Zugang
+## Claude access
 
-Die App nutzt das [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk), also dieselbe Anmeldung wie Claude Code:
+The app uses the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk), i.e. the same login as Claude Code:
 
-- **Claude-Abo:** einmal im Terminal `claude` starten und `/login` ausführen. Die Läufe zählen dann auf dein Abo-Kontingent.
-- **API-Schlüssel:** alternativ die Umgebungsvariable `ANTHROPIC_API_KEY` setzen; dann wird pro Token abgerechnet.
+- **Claude subscription:** run `claude` in a terminal once and enter `/login`. The runs then count against your subscription quota.
+- **API key:** alternatively set the `ANTHROPIC_API_KEY` environment variable; you are then billed per token.
 
-Die angezeigten Kosten sind der API-Gegenwert der verbrauchten Tokens. Mit Abo ist das eine Orientierung, keine Rechnung.
+The cost shown is the API equivalent of the tokens used. With a subscription it is a guide, not a bill.
 
-## Echter Arm
+## Real arm
 
-### Einrichtung
+### Setup
 
-1. **Arm kalibrieren** (falls noch nicht geschehen) mit `lerobot-calibrate`. Die App verwendet diese Kalibrierung
+1. **Calibrate the arm** (if you have not done so yet) with `lerobot-calibrate`. The app uses this calibration
    (`~/.cache/huggingface/lerobot/calibration/robots/so_follower/<robot_id>.json`).
-2. `cp config.example.toml config.toml` und unter `[real]` den seriellen Port (`lerobot-find-port`) und die `robot_id` eintragen.
-3. **Kameras** anschließen, mit `python -m so101_agent cameras` die Indizes herausfinden (speichert je ein Testbild nach
-   `data/camera_test/`) und in `config.toml` eintragen. Sinnvoll sind
-   - eine **fest montierte Kamera** mit Blick von oben oder schräg auf den Tisch (z. B. `top`) und
-   - optional eine Kamera am Greifer, die `wrist` heißen muss.
-4. Der Arm muss so stehen, dass die Unterseite der Basis auf Höhe der Tischfläche liegt (sonst `table_z` anpassen).
+2. `cp config.example.toml config.toml` and enter the serial port (`lerobot-find-port`) and the `robot_id` under `[real]`.
+3. Connect the **cameras**, find their indices with `python -m so101_agent cameras` (saves one test image each to
+   `data/camera_test/`) and enter them in `config.toml`. A good setup is
+   - a **fixed camera** looking at the table from above or at an angle (e.g. `top`) and
+   - optionally a camera on the gripper, which must be named `wrist`.
+4. The arm must stand so that the underside of the base is level with the table surface (otherwise adjust `table_z`).
 
-### Erster Start am echten Arm
+### First start on the real arm
 
-Der Hardware-Teil ist noch unerprobt. Geh beim ersten Mal in dieser Reihenfolge vor und halte die Hand am Netzteil:
+The hardware part is still untried. The first time, go through these steps in order and keep a hand on the power supply:
 
-1. Arm in die Ruheposition legen, einstecken, `python -m so101_agent --real` starten. Die Motoren bleiben zunächst **aus**.
-2. **Digitalen Zwilling prüfen:** Den Arm von Hand bewegen und mit dem Bild „Digitaler Zwilling“ vergleichen. Jedes Gelenk
-   muss sich in dieselbe Richtung und etwa gleich weit bewegen. Kleine Abweichungen lassen sich mit `[real.offsets_deg]`
-   korrigieren. Dreht ein Gelenk falsch herum, **nicht weitermachen** – dann passt die Kalibrierung nicht zum Modell.
-3. Arm zurück in die Ruheposition, **Motoren an**. Der Arm muss ruhig stehen bleiben.
-4. **Home** drücken und zusehen. In `config.toml` ist für den Anfang eine niedrige Geschwindigkeit sinnvoll
+1. Put the arm in the rest position, plug it in and start `python -m so101_agent --real`. The motors stay **off** at first.
+2. **Check the digital twin:** move the arm by hand and compare it with the “Digital twin” image. Every joint
+   must move in the same direction and about the same distance. Small deviations can be corrected with `[real.offsets_deg]`.
+   If a joint turns the wrong way round, **do not continue** – the calibration then does not match the model.
+3. Put the arm back in the rest position and press **Motors on**. The arm must stay still.
+4. Press **Home** and watch. A low speed in `config.toml` is sensible to begin with
    (`[limits] max_speed_deg_s = 40`).
-5. **Kamera kalibrieren** (unten), dann die erste einfache Aufgabe geben, z. B. „Fahre 10 cm über die Tischmitte und wieder zurück“.
+5. **Calibrate the camera** (below), then give a first simple task, e.g. “Move 10 cm above the centre of the table and back again”.
 
-### Kamera kalibrieren
+### Calibrating a camera
 
-Damit Claude Pixel in Tischkoordinaten umrechnen kann, braucht jede fest montierte Kamera eine Kalibrierung. Zwei Wege:
+For Claude to convert pixels into table coordinates, every fixed camera needs a calibration. There are two ways:
 
-- **Per Klick** (zuverlässig, 2 Minuten): Im Bereich „Kamera-Kalibrierung“ auf „Kalibrieren …“. Der Arm fährt nacheinander
-  Punkte knapp über dem Tisch an, du klickst im Bild jeweils auf die Greiferspitze. Nach 6–8 Punkten „Berechnen und speichern“.
-- **Durch Claude** (wie im Video): Aufgabe „Kalibriere die Kamera top“ geben. Claude fährt Punkte an, sucht die
-  Greiferspitze selbst im Bild und prüft das Ergebnis. Dauert länger und kostet Tokens.
+- **By clicking** (reliable, 2 minutes): in the “Camera calibration” section press “Calibrate …”. The arm moves to a series of
+  points just above the table, and each time you click on the gripper tip in the image. After 6–8 points press “Compute and save”.
+- **By Claude** (as in the video): give the task “Calibrate the camera top”. Claude moves to points, finds the
+  gripper tip in the image by itself and checks the result. This takes longer and costs tokens.
 
-Die Kalibrierung liegt in `data/camera_calibration_real.json` und gilt, solange Kamera und Arm nicht verschoben werden.
+The calibration is stored in `data/camera_calibration_real.json` and stays valid as long as neither the camera nor the arm is moved.
 
-## Sicherheit
+## Safety
 
-Ein Sprachmodell steuert echte Motoren. Die App begrenzt deshalb, was passieren kann:
+A language model is controlling real motors. The app therefore limits what can happen:
 
-- **STOP** hält den Arm an und sperrt jede weitere Bewegung bis zur Freigabe.
-- Jede Bewegung wird **vor dem Start geprüft**: Gelenkgrenzen (Modell und deine Kalibrierung), kein Teil des Arms unter der
-  Tischfläche, Zielpunkt innerhalb des erlaubten Bereichs. Abgelehnte Bewegungen bekommt Claude mit Begründung zurück.
-- **Begrenzte Geschwindigkeit** und weiche Bahnen; Bewegungen, denen der Arm nicht folgt (Hindernis, Überlast), werden abgebrochen.
-- **Sanfter Greifer:** begrenzte Greifkraft, und nach dem Zugreifen wird nicht weiter gegen das Objekt gedrückt.
-- **Überhitzungsschutz:** Steht der Arm lange ausgestreckt, während Claude nachdenkt, klappt er sich automatisch zurück
-  (`auto_park_s`); bei zu heißen Motoren werden Bewegungen verweigert.
-- Claude hat **nur die Roboter-Werkzeuge**: keine Shell und keinen Dateizugriff über Claude Code. Das Werkzeug `run_python`
-  führt allerdings von Claude geschriebenen Python-Code im Prozess der App aus (für Bildverarbeitung und Abläufe). Die App
-  lauscht deshalb nur auf `127.0.0.1` und lehnt Anfragen fremder Webseiten ab. Nicht ins Netz freigeben.
+- **STOP** halts the arm and blocks every further motion until you release it.
+- Every motion is **checked before it starts**: joint limits (the model's and your calibration's), no part of the arm below the
+  table surface, target inside the allowed area. Refused motions are returned to Claude with the reason.
+- **Limited speed** and smooth trajectories; motions the arm cannot follow (obstacle, overload) are aborted.
+- **Gentle gripper:** limited grip force, and after closing it does not keep pressing against the object.
+- **Overheating protection:** if the arm stays stretched out for a long time while Claude is thinking, it folds itself back
+  automatically (`auto_park_s`); when the motors are too hot, motions are refused.
+- Claude has **only the robot tools**: no shell and no file access through Claude Code. The `run_python` tool does, however,
+  run Python code written by Claude inside the app's process (for image processing and sequences of steps). The app
+  therefore listens only on `127.0.0.1` and rejects requests from other websites. Do not expose it to the network.
 
-Das ersetzt keine Aufsicht: Bleib beim echten Arm dabei, halte den Arbeitsbereich frei und das Netzteil in Reichweite.
+This is no substitute for supervision: stay with the real arm, keep the workspace clear and the power supply within reach.
 
-## Wie es funktioniert
+## How it works
 
 ```
-Browser (Aufgabe, STOP, Kameras, Verlauf)
+Browser (task, STOP, cameras, log)
         │  HTTP + WebSocket
 server.py ── agent.py ── Claude (Agent SDK) ──┐
-        │                                     │ Werkzeuge: look, move_to, pick, place,
+        │                                     │ Tools: look, move_to, pick, place,
         │                                     │ gripper, go_pose, run_python, …
      robot.py  ◄──────────────────────────────┘
-   (Prüfungen, Bahnen, STOP)
+   (checks, trajectories, STOP)
         │
    ┌────┴─────────────┐
 backends/sim.py   backends/real.py
- (MuJoCo-Physik)   (LeRobot, Feetech-Servos, OpenCV-Kameras)
+ (MuJoCo physics)  (LeRobot, Feetech servos, OpenCV cameras)
 ```
 
-- `kinematics.py` rechnet zwischen Gelenkwinkeln und Greifposition um (auf Basis des MuJoCo-Modells des SO-101) und
-  prüft Kollisionen mit dem Tisch.
-- `robot.py` ist die einzige Stelle, die Bewegungen ausführt – für Simulation und echten Arm derselbe Code.
-- `vision.py` enthält die Pixel-↔-Tisch-Umrechnung, das Koordinatengitter und eine einfache Farberkennung.
-- `prompt.py` beschreibt Claude den Arm: Koordinatensystem, Reichweite, Greifergeometrie, Arbeitsweise.
+- `kinematics.py` converts between joint angles and the grasp position (based on the MuJoCo model of the SO-101) and
+  checks for collisions with the table.
+- `robot.py` is the only place that executes motions – the same code for the simulation and the real arm.
+- `vision.py` contains the pixel ↔ table conversion, the coordinate grid and a simple colour detection.
+- `prompt.py` describes the arm to Claude: coordinate system, reach, gripper geometry, how to work.
 
-Koordinaten: Ursprung unten in der Mitte der Basis, **x nach vorn, y nach links, z nach oben**, Tischfläche bei z = 0, alles in Metern.
+Coordinates: origin at the bottom centre of the base, **x forward, y to the left, z up**, table surface at z = 0, everything in metres.
 
-### Was der SO-101 kann – und was nicht
+### What the SO-101 can do – and what it cannot
 
-- Senkrechtes Greifen von oben geht etwa **11–29 cm** vor der Basis und bis ca. 7 cm Höhe. Weiter außen oder höher muss
-  der Greifer flacher stehen (bis ca. 40 cm). Claude kennt diese Grenzen und wählt den Winkel selbst.
-- Der Arm hat 5 Achsen: Der Greifer zeigt immer von der Basis weg, nur die Drehung um die eigene Achse ist frei.
-- Der Greifer öffnet bis ca. 65 mm.
+- Grasping straight down from above works about **11–29 cm** in front of the base and up to about 7 cm height. Further out or
+  higher the gripper has to be flatter (up to about 40 cm). Claude knows these limits and chooses the angle itself.
+- The arm has 5 axes: the gripper always points away from the base; only the rotation about its own axis is free.
+- The gripper opens to about 65 mm.
 
 ## Tests
 
@@ -145,10 +145,10 @@ pip install pytest
 python -m pytest
 ```
 
-Die Tests laufen ohne Hardware und ohne Claude: Kinematik, Greifen/Ablegen in der Simulation, STOP, Blockade-Erkennung,
-Kamera-Umrechnung und die Umrechnung der Servo-Werte des echten Arms.
+The tests run without hardware and without Claude: kinematics, picking and placing in the simulation, STOP, blockage detection,
+camera conversion and the conversion of the real arm's servo values.
 
-## Lizenz der Robotermodelle
+## Licence of the robot models
 
-Das MuJoCo-Modell und die 3D-Gitter des SO-101 stammen von [TheRobotStudio/SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100)
-(Apache-2.0). Details und Änderungen: [NOTICE.md](NOTICE.md).
+The MuJoCo model and the 3D meshes of the SO-101 come from [TheRobotStudio/SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100)
+(Apache-2.0). Details and changes: [NOTICE.md](NOTICE.md).

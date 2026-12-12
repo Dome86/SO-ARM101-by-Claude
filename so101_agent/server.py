@@ -35,7 +35,7 @@ def make_backend(cfg: Config) -> Backend:
     from .backends.real import RealBackend
 
     if not cfg.serial_port:
-        raise SystemExit("Für den echten Arm fehlt der serielle Port: in config.toml unter [real] port = \"/dev/tty...\" eintragen oder --port angeben.")
+        raise SystemExit("The serial port of the real arm is missing: set port = \"/dev/tty...\" under [real] in config.toml or pass --port.")
     return RealBackend(cfg.serial_port, cfg.robot_id, cfg.cameras, cfg.offsets_deg)
 
 
@@ -109,7 +109,7 @@ def create_app(cfg: Config) -> FastAPI:
             if cfg.auto_park_s > 0 and time.monotonic() - last_park > 2.0:
                 last_park = time.monotonic()
                 if await asyncio.to_thread(ctx.robot.auto_park, cfg.auto_park_s):
-                    ctx.broadcast({"type": "info", "text": "Arm war länger untätig und wurde zum Schutz der Motoren in die Home-Position gefahren.", "t": time.time()})
+                    ctx.broadcast({"type": "info", "text": "The arm was idle for a while and has been moved to the home position to protect the motors.", "t": time.time()})
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -148,7 +148,7 @@ def create_app(cfg: Config) -> FastAPI:
 
     def require_idle() -> None:
         if ctx.agent.running:
-            raise HTTPException(409, "Claude steuert gerade den Arm. Erst STOP drücken oder das Ende der Aufgabe abwarten.")
+            raise HTTPException(409, "Claude is controlling the arm right now. Press STOP first or wait for the task to finish.")
 
     # ------------------------------------------------------------------ pages
     @app.get("/")
@@ -197,13 +197,13 @@ def create_app(cfg: Config) -> FastAPI:
     @app.post("/api/stop")
     async def stop():
         await ctx.agent.stop()
-        ctx.broadcast({"type": "info", "text": "STOP gedrückt: Bewegung abgebrochen, der Arm hält seine Position.", "t": time.time()})
+        ctx.broadcast({"type": "info", "text": "STOP pressed: motion aborted, the arm is holding its position.", "t": time.time()})
         return {"ok": True}
 
     @app.post("/api/release")
     async def release():
         ctx.robot.clear_stop()
-        ctx.broadcast({"type": "info", "text": "STOP freigegeben.", "t": time.time()})
+        ctx.broadcast({"type": "info", "text": "STOP released.", "t": time.time()})
         return {"ok": True}
 
     @app.post("/api/motors")
@@ -223,7 +223,7 @@ def create_app(cfg: Config) -> FastAPI:
     async def sim_reset(body: dict):
         require_idle()
         if not isinstance(ctx.backend, SimBackend):
-            raise HTTPException(400, "nur in der Simulation")
+            raise HTTPException(400, "simulation only")
         scene = body.get("scene") or ctx.backend.scene
         was_on = ctx.backend.torque_on
         try:
@@ -243,11 +243,11 @@ def create_app(cfg: Config) -> FastAPI:
         prompt = str(body.get("prompt", "")).strip()
         model, effort = body.get("model") or cfg.model, body.get("effort") or cfg.effort
         if not prompt:
-            raise HTTPException(400, "Bitte eine Aufgabe eingeben.")
+            raise HTTPException(400, "Please enter a task.")
         if model not in MODELS or effort not in EFFORTS:
-            raise HTTPException(400, "Unbekanntes Modell oder Effort.")
+            raise HTTPException(400, "Unknown model or effort.")
         if not ctx.backend.torque_on:
-            raise HTTPException(409, "Die Motoren sind aus. Bitte zuerst „Motoren an“ drücken.")
+            raise HTTPException(409, "The motors are off. Press “Motors on” first.")
         try:
             ctx.agent.start_task(prompt, model, effort)
         except RuntimeError as e:

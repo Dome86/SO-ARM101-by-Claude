@@ -8,19 +8,19 @@ from pathlib import Path
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="so101_agent", description="Claude steuert einen SO-101-Roboterarm (Simulation oder echter Arm).")
+    parser = argparse.ArgumentParser(prog="so101_agent", description="Claude controls an SO-101 robot arm (simulation or real arm).")
     sub = parser.add_subparsers(dest="command")
-    run = sub.add_parser("run", help="App starten (Standard)")
+    run = sub.add_parser("run", help="start the app (default)")
     for p in (parser, run):
-        p.add_argument("--config", type=Path, default=None, help="Pfad zur config.toml (Standard: ./config.toml)")
+        p.add_argument("--config", type=Path, default=None, help="path to config.toml (default: ./config.toml)")
         mode = p.add_mutually_exclusive_group()
-        mode.add_argument("--sim", action="store_const", const="sim", dest="mode", help="Simulation")
-        mode.add_argument("--real", action="store_const", const="real", dest="mode", help="echter Arm")
-        p.add_argument("--port", dest="serial_port", default=None, help="serieller Port des Arms, z. B. /dev/tty.wchusbserial...")
-        p.add_argument("--http-port", type=int, default=None, help="Port der Weboberfläche (Standard 8101)")
-        p.add_argument("--scene", default=None, help="Szene der Simulation")
+        mode.add_argument("--sim", action="store_const", const="sim", dest="mode", help="simulation")
+        mode.add_argument("--real", action="store_const", const="real", dest="mode", help="real arm")
+        p.add_argument("--port", dest="serial_port", default=None, help="serial port of the arm, e.g. /dev/tty.wchusbserial...")
+        p.add_argument("--http-port", type=int, default=None, help="port of the web interface (default 8101)")
+        p.add_argument("--scene", default=None, help="simulation scene")
         p.add_argument("-v", "--verbose", action="store_true")
-    cams = sub.add_parser("cameras", help="angeschlossene Kameras auflisten und je ein Testbild speichern")
+    cams = sub.add_parser("cameras", help="list the connected cameras and save a test image of each")
     cams.add_argument("--out", type=Path, default=Path("data/camera_test"))
     args = parser.parse_args()
 
@@ -32,7 +32,7 @@ def main() -> None:
         args.out.mkdir(parents=True, exist_ok=True)
         found = list_cameras()
         if not found:
-            print("Keine Kamera gefunden (Kamera-Freigabe für das Terminal in den macOS-Systemeinstellungen prüfen).")
+            print("No camera found (check the camera permission for the terminal in the macOS System Settings).")
         for cam in found:
             path = args.out / f"camera_{cam['index']}.jpg"
             cv2.imwrite(str(path), cam["frame"])
@@ -46,8 +46,8 @@ def main() -> None:
     from .server import create_app
 
     cfg = load_config(args.config, mode=args.mode, serial_port=args.serial_port, port=args.http_port, scene=args.scene)
-    where = "SIMULATION" if cfg.mode == "sim" else f"ECHTER ARM an {cfg.serial_port}"
-    print(f"\n  SO-101 Claude Agent - {where}\n  Oberfläche: http://{cfg.host}:{cfg.port}\n")
+    where = "SIMULATION" if cfg.mode == "sim" else f"REAL ARM on {cfg.serial_port}"
+    print(f"\n  SO-101 Claude Agent - {where}\n  Web interface: http://{cfg.host}:{cfg.port}\n")
     uvicorn.run(create_app(cfg), host=cfg.host, port=cfg.port, log_level="warning")
 
 

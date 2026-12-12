@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="de">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -100,10 +100,10 @@
 <header>
   <h1>SO-101 · Claude</h1>
   <span id="mode" class="badge">…</span>
-  <span class="dot" id="conn" title="Verbindung zur App"></span>
+  <span class="dot" id="conn" title="Connection to the app"></span>
   <span class="grow"></span>
-  <button id="release" title="STOP aufheben, der Arm darf sich wieder bewegen">STOP freigeben</button>
-  <button id="stop" title="Bewegung sofort abbrechen (Esc)">STOP</button>
+  <button id="release" title="Clear STOP so the arm may move again">Release STOP</button>
+  <button id="stop" title="Abort the motion immediately (Esc)">STOP</button>
 </header>
 
 <main>
@@ -113,21 +113,21 @@
     <div class="card">
       <h2>Arm</h2>
       <div class="row" style="margin-bottom:10px">
-        <button id="motors">Motoren an</button>
-        <button id="home" title="Arm zurückklappen, freie Sicht auf den Tisch">Home</button>
-        <button id="rest" title="Parkposition">Ruheposition</button>
+        <button id="motors">Motors on</button>
+        <button id="home" title="Fold the arm back for a clear view of the table">Home</button>
+        <button id="rest" title="Parking pose">Rest position</button>
         <span class="grow"></span>
-        <label class="chk"><input type="checkbox" id="grid"> Koordinatengitter</label>
+        <label class="chk"><input type="checkbox" id="grid"> Coordinate grid</label>
       </div>
       <div class="kv">
         <div><span>x (m)</span><b id="sx">–</b></div>
         <div><span>y (m)</span><b id="sy">–</b></div>
         <div><span>z (m)</span><b id="sz">–</b></div>
-        <div><span>Neigung</span><b id="sp">–</b></div>
-        <div><span>Greifer</span><b id="sg">–</b></div>
-        <div><span>hält Objekt</span><b id="sh">–</b></div>
-        <div><span>Motoren</span><b id="sm">–</b></div>
-        <div><span>Temperatur</span><b id="st">–</b></div>
+        <div><span>Pitch</span><b id="sp">–</b></div>
+        <div><span>Gripper</span><b id="sg">–</b></div>
+        <div><span>Holding object</span><b id="sh">–</b></div>
+        <div><span>Motors</span><b id="sm">–</b></div>
+        <div><span>Temperature</span><b id="st">–</b></div>
       </div>
       <div class="joints" id="joints"></div>
     </div>
@@ -136,33 +136,33 @@
       <h2>Simulation</h2>
       <div class="row">
         <select id="scene"></select>
-        <button id="simreset">Szene zurücksetzen</button>
+        <button id="simreset">Reset scene</button>
       </div>
     </div>
 
     <div class="card" id="calcard" hidden>
-      <h2>Kamera-Kalibrierung</h2>
+      <h2>Camera calibration</h2>
       <div class="row">
         <span id="calstatus" class="hint"></span>
         <span class="grow"></span>
         <select id="calcam"></select>
-        <button id="calopen">Kalibrieren …</button>
+        <button id="calopen">Calibrate …</button>
       </div>
     </div>
   </section>
 
   <section class="right">
-    <div id="log"><div class="empty" id="empty"><p><b>Gib dem Roboter eine Aufgabe.</b></p><p>Motoren einschalten, dann unten in normaler Sprache schreiben, was der Arm tun soll – zum Beispiel „Lege den roten Würfel in die Kiste“.</p></div></div>
+    <div id="log"><div class="empty" id="empty"><p><b>Give the robot a task.</b></p><p>Switch the motors on, then describe below in plain language what the arm should do – for example “Put the red cube in the bin”.</p></div></div>
     <form id="task">
-      <textarea id="prompt" placeholder="Aufgabe für den Roboter … (Enter = starten, Umschalt+Enter = neue Zeile)"></textarea>
+      <textarea id="prompt" placeholder="Task for the robot … (Enter = start, Shift+Enter = new line)"></textarea>
       <div class="row">
-        <select id="model" title="Modell"></select>
-        <select id="effort" title="Denkaufwand (Effort)"></select>
-        <span class="working">Claude arbeitet …</span>
+        <select id="model" title="Model"></select>
+        <select id="effort" title="Thinking effort"></select>
+        <span class="working">Claude is working …</span>
         <span class="grow"></span>
         <span class="hint" id="cost"></span>
-        <button type="button" id="new">Neue Unterhaltung</button>
-        <button type="submit" class="primary" id="send">Aufgabe starten</button>
+        <button type="button" id="new">New conversation</button>
+        <button type="submit" class="primary" id="send">Start task</button>
       </div>
     </form>
   </section>
@@ -171,20 +171,20 @@
 <dialog id="lightbox"><img alt=""></dialog>
 
 <dialog id="caldlg">
-  <h3 style="margin:0 0 4px">Kamera „<span id="calname"></span>“ kalibrieren</h3>
+  <h3 style="margin:0 0 4px">Calibrate camera “<span id="calname"></span>”</h3>
   <ol class="steps">
-    <li>„Nächsten Punkt anfahren“: Der Arm fährt mit geschlossenem Greifer knapp über den Tisch.</li>
-    <li>Im Bild genau auf die <b>Greiferspitze</b> klicken. Mindestens 4, besser 6–8 Punkte.</li>
-    <li>„Berechnen und speichern“.</li>
+    <li>“Go to next point”: the arm moves the closed gripper to just above the table.</li>
+    <li>Click exactly on the <b>gripper tip</b> in the image. At least 4 points, ideally 6–8.</li>
+    <li>“Compute and save”.</li>
   </ol>
-  <img id="calimg" alt="Kamerabild">
+  <img id="calimg" alt="Camera image">
   <div class="row" style="margin-top:10px">
-    <button id="calgoto">Nächsten Punkt anfahren</button>
-    <button id="calsolve" class="primary">Berechnen und speichern</button>
-    <button id="calclear">Zurücksetzen</button>
+    <button id="calgoto">Go to next point</button>
+    <button id="calsolve" class="primary">Compute and save</button>
+    <button id="calclear">Reset</button>
     <span id="calinfo" class="hint"></span>
     <span class="grow"></span>
-    <button id="calclose">Schließen</button>
+    <button id="calclose">Close</button>
   </div>
 </dialog>
 
@@ -205,7 +205,7 @@ const act = (fn) => async (...a) => { try { await fn(...a); } catch (e) { addMsg
 const log = $('log');
 function scroll() { log.scrollTop = log.scrollHeight; }
 function addMsg(cls, text) { $('empty')?.remove(); const m = el('div', 'msg ' + cls, text); log.append(m); scroll(); return m; }
-// Fett und `Code` aus Claudes Antworten darstellen – ohne HTML einzufügen, nur über Textknoten.
+// Render bold and `code` from Claude's replies – without inserting HTML, only through text nodes.
 function addRich(cls, text) {
   const m = addMsg(cls, '');
   for (const part of String(text).split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/)) {
@@ -238,7 +238,7 @@ function addToolResult(ev) {
   if (ev.images && ev.images.length) {
     const wrap = el('div', 'imgs');
     for (const im of ev.images) {
-      const fig = el('figure'); const img = el('img'); img.src = 'data:image/jpeg;base64,' + im.data; img.alt = im.caption || 'Kamerabild';
+      const fig = el('figure'); const img = el('img'); img.src = 'data:image/jpeg;base64,' + im.data; img.alt = im.caption || 'Camera image';
       img.onclick = () => { $('lightbox').querySelector('img').src = img.src; $('lightbox').showModal(); };
       fig.append(img); if (im.caption) fig.append(el('figcaption', null, im.caption)); wrap.append(fig);
     }
@@ -247,7 +247,7 @@ function addToolResult(ev) {
   scroll();
 }
 function addResult(ev) {
-  const parts = [ev.is_error ? 'Abgebrochen' : 'Fertig', `${ev.duration_s} s`, `davon ${ev.moving_s} s Bewegung`];
+  const parts = [ev.is_error ? 'Aborted' : 'Done', `${ev.duration_s} s`, `of which ${ev.moving_s} s moving`];
   if (ev.cost_usd != null) parts.push(`$${ev.cost_usd.toFixed(2)}`);
   $('empty')?.remove(); log.append(el('div', 'result' + (ev.is_error ? ' bad' : ''), parts.join(' · '))); scroll();
 }
@@ -262,7 +262,7 @@ function handle(ev) {
     case 'tool_result': addToolResult(ev); break;
     case 'result': addResult(ev); break;
     case 'status': setRunning(ev.running); break;
-    case 'reset': log.replaceChildren(el('div', 'msg info', 'Neue Unterhaltung gestartet.')); openTools = []; break;
+    case 'reset': log.replaceChildren(el('div', 'msg info', 'New conversation started.')); openTools = []; break;
     case 'state': setState(ev); break;
   }
 }
@@ -278,22 +278,22 @@ function setState(s) {
   $('sx').textContent = t.x?.toFixed(3) ?? '–'; $('sy').textContent = t.y?.toFixed(3) ?? '–'; $('sz').textContent = t.z?.toFixed(3) ?? '–';
   $('sp').textContent = t.pitch != null ? t.pitch.toFixed(0) + '°' : '–';
   $('sg').textContent = r.gripper_percent != null ? r.gripper_percent.toFixed(0) + ' %' : '–';
-  $('sh').textContent = r.holding_object ? 'ja' : 'nein';
-  $('sm').textContent = r.motors_on ? 'an' : 'aus';
+  $('sh').textContent = r.holding_object ? 'yes' : 'no';
+  $('sm').textContent = r.motors_on ? 'on' : 'off';
   const temps = Object.values(r.health?.temperature_c || {}).filter((v) => v != null);
   $('st').textContent = temps.length ? Math.max(...temps).toFixed(0) + ' °C' : '–';
   $('st').className = temps.length && Math.max(...temps) >= 60 ? 'warn' : '';
-  $('motors').textContent = r.motors_on ? 'Motoren aus' : 'Motoren an';
+  $('motors').textContent = r.motors_on ? 'Motors off' : 'Motors on';
   $('motors').classList.toggle('on', !!r.motors_on);
   $('joints').textContent = Object.entries(r.joints_deg || {}).map(([k, v]) => `${k.replace('shoulder_', 's_').replace('_flex', '').replace('wrist_', 'w_')} ${v.toFixed(0)}°`).join('  ·  ');
   const a = s.agent || {};
-  $('cost').textContent = a.cost_usd ? `Kosten dieser Unterhaltung: $${a.cost_usd.toFixed(2)}` : '';
+  $('cost').textContent = a.cost_usd ? `Cost of this conversation: $${a.cost_usd.toFixed(2)}` : '';
 }
 
 // ---------------------------------------------------------------- cameras
-const CAM_LABELS = { top: 'Draufsicht', side: 'Seite', wrist: 'Greifer', front: 'Front', twin: 'Digitaler Zwilling' };
+const CAM_LABELS = { top: 'Top view', side: 'Side', wrist: 'Gripper', front: 'Front', twin: 'Digital twin' };
 function startCamera(name) {
-  const box = el('div', 'cam'); const img = el('img'); img.alt = 'Kamera ' + name;
+  const box = el('div', 'cam'); const img = el('img'); img.alt = 'Camera ' + name;
   const label = el('div', 'label', CAM_LABELS[name] || name); label.append(' ', el('small', null, name));
   box.append(img, label); $('cams').append(box);
   const next = () => {
@@ -338,9 +338,9 @@ let calTimer = null;
 async function calRefresh() {
   const cam = $('calcam').value; if (!cam) return;
   const c = await api(`/api/calibration/${cam}`);
-  $('calinfo').textContent = `${c.points.length} Punkt(e)` + (c.calibrated ? ' · kalibriert' : '');
+  $('calinfo').textContent = `${c.points.length} point(s)` + (c.calibrated ? ' · calibrated' : '');
   const all = await api('/api/info');
-  $('calstatus').textContent = all.agent_cameras.map((n) => `${n}: ${all.calibrated.includes(n) ? 'kalibriert' : 'nicht kalibriert'}`).join(' · ');
+  $('calstatus').textContent = all.agent_cameras.map((n) => `${n}: ${all.calibrated.includes(n) ? 'calibrated' : 'not calibrated'}`).join(' · ');
 }
 $('calopen').onclick = act(async () => {
   $('calname').textContent = $('calcam').value; $('caldlg').showModal(); await calRefresh();
@@ -357,14 +357,14 @@ $('calimg').onclick = act(async (e) => {
 });
 $('calsolve').onclick = act(async () => {
   const res = await api(`/api/calibration/${$('calcam').value}/solve`, {});
-  await calRefresh(); $('calinfo').textContent += ` · mittlerer Fehler ${res.mean_error_mm} mm (max. ${res.max_error_mm} mm)`;
+  await calRefresh(); $('calinfo').textContent += ` · mean error ${res.mean_error_mm} mm (max ${res.max_error_mm} mm)`;
 });
 $('calclear').onclick = act(async () => { await api(`/api/calibration/${$('calcam').value}`, undefined, 'DELETE'); await calRefresh(); });
 
 // ---------------------------------------------------------------- start
 (async () => {
   info = await api('/api/info');
-  $('mode').textContent = info.mode === 'sim' ? 'SIMULATION' : 'ECHTER ARM';
+  $('mode').textContent = info.mode === 'sim' ? 'SIMULATION' : 'REAL ARM';
   $('mode').classList.add(info.mode);
   info.cameras.forEach(startCamera);
   for (const [id, name] of Object.entries(info.models)) $('model').append(new Option(name, id, false, id === info.model));

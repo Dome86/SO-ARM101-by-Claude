@@ -1,8 +1,8 @@
-# Kopiere diese Datei nach config.toml und passe sie an.
+# Copy this file to config.toml and adjust it.
 #   cp config.example.toml config.toml
 
-mode = "sim"          # "sim" = Simulation, "real" = echter Arm (oder per --sim / --real beim Start)
-host = "127.0.0.1"    # nur von diesem Rechner erreichbar - so lassen
+mode = "sim"          # "sim" = simulation, "real" = real arm (or pass --sim / --real at startup)
+host = "127.0.0.1"    # reachable from this computer only - leave as is
 port = 8101
 
 [agent]
@@ -13,28 +13,28 @@ effort = "medium"           # low, medium, high, xhigh
 scene = "cubes"             # cubes, sort, empty
 
 [real]
-port = "/dev/tty.usbmodemXXXX"   # serieller Port des Follower-Arms (lerobot-find-port)
-robot_id = "follower"            # Name der LeRobot-Kalibrierung (lerobot-calibrate --robot.id=...)
-auto_park_s = 45                 # untätigen, ausgestreckten Arm nach so vielen Sekunden zurückklappen (0 = nie)
+port = "/dev/tty.usbmodemXXXX"   # serial port of the follower arm (lerobot-find-port)
+robot_id = "follower"            # name of the LeRobot calibration (lerobot-calibrate --robot.id=...)
+auto_park_s = 45                 # fold the idle, extended arm back after this many seconds (0 = never)
 
-# Kameras: Index mit `python -m so101_agent cameras` herausfinden.
-# Eine fest montierte Kamera mit Blick auf den Tisch (z. B. "top") ist für präzises Greifen nötig;
-# eine Kamera am Greifer muss "wrist" heißen.
+# Cameras: find the index with `python -m so101_agent cameras`.
+# A fixed camera looking at the table (e.g. "top") is needed for precise grasping;
+# a camera on the gripper must be named "wrist".
 # [real.cameras.top]
 # index = 0
 # width = 1280
 # height = 720
-# rotate = 0        # 0, 90, 180 oder 270
+# rotate = 0        # 0, 90, 180 or 270
 #
 # [real.cameras.wrist]
 # index = 1
 
-# Feinkorrektur der Gelenkwinkel in Grad, falls der digitale Zwilling vom echten Arm abweicht.
+# Fine trim of the joint angles in degrees, in case the digital twin deviates from the real arm.
 # [real.offsets_deg]
 # elbow_flex = 0.0
 
 [limits]
-max_speed_deg_s = 70      # Spitzengeschwindigkeit der Gelenke; für die ersten Versuche am echten Arm z. B. 40
-table_z = 0.0             # Höhe der Tischfläche relativ zur Unterseite der Roboterbasis (m)
+max_speed_deg_s = 70      # peak joint speed; for the first trials on the real arm e.g. 40
+table_z = 0.0             # height of the table surface relative to the underside of the robot base (m)
 default_grip_force = 0.35
-# box = { x = [-0.10, 0.46], y = [-0.40, 0.40] }   # erlaubter Bereich für den Greifpunkt (m)
+# box = { x = [-0.10, 0.46], y = [-0.40, 0.40] }   # allowed area for the grasp point (m)
