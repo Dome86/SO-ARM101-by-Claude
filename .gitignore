@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.DS_Store
+# lokale Einstellungen und Laufzeitdaten (Kamera-Kalibrierung, Testbilder, Agent-Arbeitsordner)
+config.toml
+data/
+calibration/
+.claude/

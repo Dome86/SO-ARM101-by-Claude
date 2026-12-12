@@ -1,0 +1,242 @@
+"""The tools Claude gets for controlling the arm (an in-process MCP server)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import math
+import time
+import traceback
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+from claude_agent_sdk import create_sdk_mcp_server, tool
+
+from .api import CameraAPI, RobotAPI
+from .robot import Robot, RobotError
+from .vision import CameraCalibration, to_jpeg
+
+SERVER_NAME = "robot"
+MAX_IMAGES = 4
+MAX_TEXT = 8000
+
+
+def _num(desc: str) -> dict:
+    return {"type": "number", "description": desc}
+
+
+class Toolbox:
+    """Builds the tools and keeps the persistent Python namespace of one conversation."""
+
+    def __init__(self, robot: Robot, calibration: CameraCalibration, emit: Callable[[dict], None]):
+        self.robot = robot
+        self.calibration = calibration
+        self.emit = emit  # sends an event to the user interface (thread-safe)
+        self.api = RobotAPI(robot)
+        self.cam = CameraAPI(robot.backend, calibration)
+        self.reset_namespace()
+
+    def reset_namespace(self) -> None:
+        self.namespace: dict[str, Any] = {"robot": self.api, "cam": self.cam, "np": np, "cv2": cv2, "math": math, "time": time}
+
+    # ------------------------------------------------------------------ results
+    def _result(self, name: str, text: str, images: list[tuple[str, np.ndarray]] | None = None, is_error: bool = False) -> dict:
+        note = self.robot.take_notice()
+        if note:
+            text = f"NOTE: {note}\n{text}"
+        if len(text) > MAX_TEXT:
+            text = text[:MAX_TEXT] + f"\n... (truncated, {len(text) - MAX_TEXT} more characters)"
+        content: list[dict] = [{"type": "text", "text": text}]
+        shown = []
+        for caption, image in (images or [])[:MAX_IMAGES]:
+            data = base64.b64encode(to_jpeg(image, quality=80, max_side=768)).decode()
+            if caption:
+                content.append({"type": "text", "text": caption})
+            content.append({"type": "image", "data": data, "mimeType": "image/jpeg"})
+            shown.append({"caption": caption, "data": data})
+        self.emit({"type": "tool_result", "name": name, "text": text, "images": shown, "is_error": is_error})
+        return {"content": content, "is_error": is_error}
+
+    async def _call(self, name: str, fn: Callable[[], Any]) -> dict:
+        """Run a blocking robot call in a thread and turn its outcome into a tool result."""
+        try:
+            out = await asyncio.to_thread(fn)
+            return self._result(name, json.dumps(out, default=float))
+        except RobotError as e:
+            return self._result(name, f"{type(e).__name__}: {e}", is_error=True)
+        except Exception as e:  # noqa: BLE001 - the agent should see every failure
+            return self._result(name, f"{type(e).__name__}: {e}", is_error=True)
+
+    # ------------------------------------------------------------------ python
+    def _run_python(self, code: str) -> tuple[str, list, bool]:
+        out: list[str] = []
+        images: list[tuple[str, np.ndarray]] = []
+
+        def _print(*args, sep=" ", end="\n", **_):
+            out.append(sep.join(str(a) for a in args) + end)
+
+        def show(image: np.ndarray, caption: str = "") -> None:
+            """Attach an image (BGR array) to the result so that you can look at it."""
+            if len(images) >= MAX_IMAGES:
+                out.append(f"[show: only the first {MAX_IMAGES} images of a call are returned]\n")
+                return
+            images.append((caption, np.ascontiguousarray(image)))
+
+        self.namespace.update(print=_print, show=show)
+        failed = False
+        try:
+            exec(compile(code, "<agent>", "exec"), self.namespace)  # noqa: S102 - running the agent's code is the purpose of this tool
+        except RobotError as e:
+            failed = True
+            out.append(f"{type(e).__name__}: {e}\n")
+        except BaseException:  # noqa: BLE001 - report syntax errors, KeyboardInterrupt etc. as text
+            failed = True
+            lines = traceback.format_exc().splitlines()
+            start = next((i for i, line in enumerate(lines) if '"<agent>"' in line), 0)
+            out.append("\n".join(lines[start:]) + "\n")
+        return "".join(out) or "(no output)", images, failed
+
+    # ------------------------------------------------------------------ tools
+    def build(self):
+        r, api = self.robot, self.api
+
+        @tool(
+            "look",
+            "Take pictures with the cameras and get the state of the arm. Calibrated fixed cameras get the table "
+            "coordinate grid drawn on top (cyan lines = constant x, magenta lines = constant y, labels in cm) unless grid=false.",
+            {
+                "type": "object",
+                "properties": {
+                    "cameras": {"type": "array", "items": {"type": "string"}, "description": "Camera names; default: all cameras."},
+                    "grid": {"type": "boolean", "description": "Draw the table coordinate grid (default true)."},
+                },
+            },
+        )
+        async def look(args):
+            def run():
+                names = args.get("cameras") or self.cam.names
+                images = []
+                for name in names:
+                    img = self.cam.capture(name)
+                    calibrated = self.calibration.has(name)
+                    if calibrated and args.get("grid", True):
+                        img = self.calibration.draw_grid(name, img)
+                    h, w = img.shape[:2]
+                    note = "pixel<->table mapping available" if calibrated else "not calibrated: no pixel<->table mapping"
+                    images.append((f"Camera '{name}' ({w}x{h} px, {note}):", img))
+                return images
+
+            try:
+                images = await asyncio.to_thread(run)
+                return self._result("look", json.dumps(r.state(), default=float), images)
+            except Exception as e:  # noqa: BLE001
+                return self._result("look", f"{type(e).__name__}: {e}", is_error=True)
+
+        @tool("robot_state", "Current state of the arm: TCP position, pitch, roll, gripper opening, whether it holds an object, joint angles.", {"type": "object", "properties": {}})
+        async def robot_state(args):
+            return await self._call("robot_state", r.state)
+
+        @tool(
+            "move_to",
+            "Move the TCP (grasp centre between the jaws) to a position in the robot frame.",
+            {
+                "type": "object",
+                "properties": {
+                    "x": _num("metres, forward from the base"),
+                    "y": _num("metres, positive = robot's left"),
+                    "z": _num("metres above the table"),
+                    "pitch": _num("gripper angle below horizontal in degrees, 90 = straight down. Omit to get the feasible pitch closest to 90."),
+                    "roll": _num("wrist_roll joint angle in degrees. Omit to keep the current one."),
+                    "speed": _num("speed factor 0.1-1.5 (default 1.0)"),
+                    "linear": {"type": "boolean", "description": "true = straight-line TCP motion (approach/retreat); default false = fast joint motion on an arc."},
+                },
+                "required": ["x", "y", "z"],
+            },
+        )
+        async def move_to(args):
+            return await self._call("move_to", lambda: api.move_to(args["x"], args["y"], args["z"], args.get("pitch"), args.get("roll"), args.get("speed", 1.0), bool(args.get("linear", False))))
+
+        @tool(
+            "move_joints",
+            "Move single joints to absolute angles in degrees. Joints not mentioned keep their angle.",
+            {
+                "type": "object",
+                "properties": {**{j: _num("degrees") for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")}, "speed": _num("speed factor 0.1-1.5 (default 1.0)")},
+            },
+        )
+        async def move_joints(args):
+            angles = {k: v for k, v in args.items() if k != "speed"}
+            return await self._call("move_joints", lambda: api.move_joints(speed=args.get("speed", 1.0), **angles))
+
+        @tool(
+            "gripper",
+            "Open or close the gripper. Returns the reached opening and holding_object (true when the jaws were stopped by an object).",
+            {
+                "type": "object",
+                "properties": {
+                    "percent": _num("0 = closed, 100 = fully open"),
+                    "width": _num("alternative to percent: gap between the jaws in metres (max about 0.065)"),
+                    "force": _num("squeezing force 0.05-0.8 (default 0.35). Use less for fragile objects."),
+                },
+            },
+        )
+        async def gripper(args):
+            return await self._call("gripper", lambda: api.gripper(args.get("percent", 0.0), args.get("force"), args.get("width")))
+
+        @tool(
+            "go_pose",
+            "Move to a named pose: 'home' folds the arm back so that the cameras see the whole table; 'rest' is the parking pose.",
+            {"type": "object", "properties": {"name": {"type": "string", "enum": ["home", "rest"]}}, "required": ["name"]},
+        )
+        async def go_pose(args):
+            return await self._call("go_pose", lambda: r.go_pose(args["name"]))
+
+        @tool(
+            "pick",
+            "Top-down grasp: open the gripper, approach from above, descend until the TCP is at height z, close, lift. "
+            "(x, y) is the centre of the object, width its size between the jaws. Check holding_object in the result.",
+            {
+                "type": "object",
+                "properties": {
+                    "x": _num("metres"),
+                    "y": _num("metres"),
+                    "z": _num("TCP height while grasping, usually the height of the object's centre (default 0.016; the jaw tips reach 10 mm below the TCP)"),
+                    "width": _num("width of the object between the jaws in metres (default 0.03)"),
+                    "yaw": _num("table direction in degrees (from the x axis towards y) along which the jaws close, e.g. across two parallel faces of a box. Overrides roll."),
+                    "roll": _num("wrist roll in degrees (default 0 = jaws close along the radial direction). Prefer yaw."),
+                    "force": _num("squeezing force 0.05-0.8"),
+                },
+                "required": ["x", "y"],
+            },
+        )
+        async def pick(args):
+            return await self._call("pick", lambda: api.pick(args["x"], args["y"], args.get("z", 0.016), args.get("width", 0.03), args.get("roll", 0.0), args.get("force"), yaw=args.get("yaw")))
+
+        @tool(
+            "place",
+            "Carry the held object to (x, y), lower the TCP to height z, open the gripper and retreat upwards.",
+            {
+                "type": "object",
+                "properties": {"x": _num("metres"), "y": _num("metres"), "z": _num("TCP height at release (default 0.018)"), "yaw": _num("table direction of the jaws at release in degrees (default: keep the wrist roll)"), "roll": _num("wrist roll in degrees (default: keep)")},
+                "required": ["x", "y"],
+            },
+        )
+        async def place(args):
+            return await self._call("place", lambda: api.place(args["x"], args["y"], args.get("z", 0.018), args.get("roll"), yaw=args.get("yaw")))
+
+        @tool(
+            "run_python",
+            "Run Python code in a persistent session (variables stay between calls). Available: robot, cam, np, cv2, math, time, "
+            "print(...) and show(image, caption) to look at an image (at most 4 per call). Use it for image processing "
+            "(e.g. locating objects precisely with OpenCV), for loops over several objects and for anything the other tools do not cover.",
+            {"type": "object", "properties": {"code": {"type": "string", "description": "Python source code"}}, "required": ["code"]},
+        )
+        async def run_python(args):
+            text, images, failed = await asyncio.to_thread(self._run_python, args.get("code", ""))
+            return self._result("run_python", text, images, is_error=failed)
+
+        tools = [look, robot_state, move_to, move_joints, gripper, go_pose, pick, place, run_python]
+        server = create_sdk_mcp_server(SERVER_NAME, "1.0.0", tools)
+        return server, [f"mcp__{SERVER_NAME}__{t.name}" for t in tools]

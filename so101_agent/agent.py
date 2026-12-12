@@ -1,0 +1,193 @@
+"""The Claude agent: one conversation that controls the arm through the tools in `tools.py`.
+
+Uses the Claude Agent SDK, i.e. the Claude Code runtime. It authenticates the same way
+Claude Code does: with your Claude subscription login (`claude` -> /login) or, if set,
+the ANTHROPIC_API_KEY environment variable.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from pathlib import Path
+from typing import Callable
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    ResultMessage,
+    TextBlock,
+    ThinkingBlock,
+    ToolUseBlock,
+)
+
+from .config import Config
+from .prompt import SYSTEM_PROMPT, session_context
+from .robot import Robot
+from .tools import Toolbox
+from .vision import CameraCalibration
+
+log = logging.getLogger(__name__)
+
+
+class AgentSession:
+    def __init__(self, cfg: Config, robot: Robot, calibration: CameraCalibration, emit: Callable[[dict], None]):
+        self.cfg, self.robot, self.calibration = cfg, robot, calibration
+        self._loop = asyncio.get_running_loop()
+        self._emit_now = emit
+        self.toolbox = Toolbox(robot, calibration, self.emit)
+        self._server, self._tool_names = self.toolbox.build()
+        self._client: ClaudeSDKClient | None = None
+        self._client_key: tuple | None = None
+        self._session_id: str | None = None
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self.running = False
+        self.turns = 0
+        self.total_cost = 0.0
+        self._worker = asyncio.create_task(self._work())
+
+    # ------------------------------------------------------------------ events
+    def emit(self, event: dict) -> None:
+        """Send an event to the user interface; may be called from any thread."""
+        event.setdefault("t", time.time())
+        self._loop.call_soon_threadsafe(self._emit_now, event)
+
+    # ------------------------------------------------------------------ public
+    def start_task(self, prompt: str, model: str, effort: str) -> None:
+        if self.running:
+            raise RuntimeError("Es läuft bereits eine Aufgabe.")
+        if self.robot.stop_event.is_set():
+            raise RuntimeError("STOP ist aktiv. Bitte zuerst freigeben.")
+        self.running = True
+        self.emit({"type": "user", "text": prompt})
+        self.emit({"type": "status", "running": True})
+        self._queue.put_nowait(("task", prompt, model, effort))
+
+    async def stop(self) -> None:
+        """STOP button: halt the arm immediately and interrupt Claude."""
+        self.robot.stop()
+        if self.running and self._client is not None:
+            try:
+                await self._client.interrupt()
+            except Exception as e:  # noqa: BLE001
+                log.warning("interrupt failed: %s", e)
+
+    def new_conversation(self) -> None:
+        self._queue.put_nowait(("reset",))
+
+    async def close(self) -> None:
+        self._worker.cancel()
+        await self._disconnect()
+
+    # ------------------------------------------------------------------ worker
+    async def _work(self) -> None:
+        """A single task owns the SDK client for its whole life (connect, queries, disconnect)."""
+        while True:
+            cmd = await self._queue.get()
+            try:
+                if cmd[0] == "task":
+                    await self._run_task(*cmd[1:])
+                elif cmd[0] == "reset":
+                    await self._disconnect()
+                    self._session_id = None
+                    self.turns, self.total_cost = 0, 0.0
+                    self.toolbox.reset_namespace()
+                    self.emit({"type": "reset"})
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.exception("agent worker")
+                self.emit({"type": "error", "text": f"{type(e).__name__}: {e}"})
+
+    def _options(self, model: str, effort: str) -> ClaudeAgentOptions:
+        workdir = Path(self.cfg.data_dir) / "agent"
+        workdir.mkdir(parents=True, exist_ok=True)
+        b = self.robot.backend
+        context = session_context(
+            b.name, b.camera_names, [c for c in b.camera_names if self.calibration.has(c)], getattr(b, "scene", None), self.robot.limits
+        )
+        return ClaudeAgentOptions(
+            system_prompt=SYSTEM_PROMPT + context,
+            model=model,
+            effort=effort,
+            thinking={"type": "adaptive", "display": "summarized"},
+            tools=[],  # no built-in tools (no shell, no file access): only the robot tools below
+            mcp_servers={"robot": self._server},
+            allowed_tools=self._tool_names,
+            strict_mcp_config=True,
+            setting_sources=[],
+            skills=[],
+            cwd=str(workdir.resolve()),
+            max_turns=400,
+            resume=self._session_id,
+            stderr=lambda line: log.debug("claude: %s", line),
+        )
+
+    async def _connect(self, model: str, effort: str) -> None:
+        await self._disconnect()
+        self._client = ClaudeSDKClient(self._options(model, effort))
+        await self._client.connect()
+        self._client_key = (model, effort)
+
+    async def _disconnect(self) -> None:
+        client, self._client, self._client_key = self._client, None, None
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception as e:  # noqa: BLE001
+                log.debug("disconnect: %s", e)
+
+    async def _run_task(self, prompt: str, model: str, effort: str) -> None:
+        started, moving0 = time.monotonic(), self.robot.moving_time
+        try:
+            if self._client is None or self._client_key != (model, effort):
+                self.emit({"type": "info", "text": f"Verbinde mit Claude ({model}, Effort {effort}) …"})
+                await self._connect(model, effort)
+            await self._client.query(prompt)
+            async for msg in self._client.receive_response():
+                if isinstance(msg, AssistantMessage):
+                    if msg.error:
+                        self.emit({"type": "error", "text": f"Claude meldet einen Fehler: {msg.error}"})
+                    for block in msg.content:
+                        if isinstance(block, TextBlock) and block.text.strip():
+                            self.emit({"type": "text", "text": block.text})
+                        elif isinstance(block, ThinkingBlock) and block.thinking.strip():
+                            self.emit({"type": "thinking", "text": block.thinking})
+                        elif isinstance(block, ToolUseBlock):
+                            self.emit({"type": "tool_use", "name": block.name.split("__")[-1], "input": block.input})
+                elif isinstance(msg, ResultMessage):
+                    self._session_id = msg.session_id or self._session_id
+                    self.turns += 1
+                    cost = msg.total_cost_usd or 0.0
+                    self.total_cost = max(self.total_cost, cost) if cost else self.total_cost
+                    duration = time.monotonic() - started
+                    moving = self.robot.moving_time - moving0
+                    self.emit(
+                        {
+                            "type": "result",
+                            "is_error": bool(msg.is_error),
+                            "subtype": msg.subtype,
+                            "duration_s": round(duration, 1),
+                            "moving_s": round(moving, 1),
+                            "thinking_s": round(max(0.0, duration - moving), 1),
+                            "cost_usd": round(cost, 4) if cost else None,
+                            "steps": msg.num_turns,
+                        }
+                    )
+        except Exception as e:  # noqa: BLE001
+            log.exception("task failed")
+            self.emit({"type": "error", "text": _explain(e)})
+            await self._disconnect()
+        finally:
+            self.running = False
+            self.emit({"type": "status", "running": False})
+
+
+def _explain(e: Exception) -> str:
+    text = f"{type(e).__name__}: {e}"
+    low = text.lower()
+    if "login" in low or "auth" in low or "api key" in low or "401" in low:
+        text += " – Claude ist nicht angemeldet. Im Terminal `claude` starten und `/login` ausführen (oder ANTHROPIC_API_KEY setzen)."
+    return text

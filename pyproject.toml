@@ -1,0 +1,38 @@
+[project]
+name = "so101-claude-agent"
+version = "0.1.0"
+description = "Claude steuert einen SO-101-Roboterarm per Texteingabe - in der Simulation und am echten Arm."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "claude-agent-sdk>=0.2",
+    "fastapi>=0.110",
+    "mujoco>=3.2",
+    "numpy",
+    "opencv-python-headless",
+    "uvicorn[standard]>=0.30",
+]
+
+[project.optional-dependencies]
+real = ["lerobot[feetech]>=0.7"]
+dev = ["pytest"]
+
+[project.scripts]
+so101-agent = "so101_agent.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["so101_agent", "so101_agent.backends"]
+
+[tool.setuptools.package-data]
+so101_agent = ["static/*", "assets/so101/*", "assets/so101/assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::RuntimeWarning"]
+
+[tool.ruff]
+line-length = 160

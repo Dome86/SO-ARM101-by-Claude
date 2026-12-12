@@ -1,0 +1,40 @@
+# Kopiere diese Datei nach config.toml und passe sie an.
+#   cp config.example.toml config.toml
+
+mode = "sim"          # "sim" = Simulation, "real" = echter Arm (oder per --sim / --real beim Start)
+host = "127.0.0.1"    # nur von diesem Rechner erreichbar - so lassen
+port = 8101
+
+[agent]
+model = "claude-opus-5-5"   # claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5, claude-haiku-5-5
+effort = "medium"           # low, medium, high, xhigh
+
+[sim]
+scene = "cubes"             # cubes, sort, empty
+
+[real]
+port = "/dev/tty.usbmodemXXXX"   # serieller Port des Follower-Arms (lerobot-find-port)
+robot_id = "follower"            # Name der LeRobot-Kalibrierung (lerobot-calibrate --robot.id=...)
+auto_park_s = 45                 # untätigen, ausgestreckten Arm nach so vielen Sekunden zurückklappen (0 = nie)
+
+# Kameras: Index mit `python -m so101_agent cameras` herausfinden.
+# Eine fest montierte Kamera mit Blick auf den Tisch (z. B. "top") ist für präzises Greifen nötig;
+# eine Kamera am Greifer muss "wrist" heißen.
+# [real.cameras.top]
+# index = 0
+# width = 1280
+# height = 720
+# rotate = 0        # 0, 90, 180 oder 270
+#
+# [real.cameras.wrist]
+# index = 1
+
+# Feinkorrektur der Gelenkwinkel in Grad, falls der digitale Zwilling vom echten Arm abweicht.
+# [real.offsets_deg]
+# elbow_flex = 0.0
+
+[limits]
+max_speed_deg_s = 70      # Spitzengeschwindigkeit der Gelenke; für die ersten Versuche am echten Arm z. B. 40
+table_z = 0.0             # Höhe der Tischfläche relativ zur Unterseite der Roboterbasis (m)
+default_grip_force = 0.35
+# box = { x = [-0.10, 0.46], y = [-0.40, 0.40] }   # erlaubter Bereich für den Greifpunkt (m)
