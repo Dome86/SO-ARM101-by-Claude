@@ -36,6 +36,17 @@ def test_pick_and_place_into_bin(rig):
     assert not robot.state()["holding_object"]
 
 
+def test_losing_the_object_is_noticed(rig):
+    backend, robot = rig
+    x, y, _ = backend.object_positions()["cube_red"]
+    assert robot.pick(x, y, 0.016, width=0.028)["holding_object"]
+    with backend._lock:  # take the cube out of the gripper behind the robot's back
+        adr = backend.model.jnt_qposadr[backend.model.body("cube_red").jntadr[0]]
+        backend.data.qpos[adr : adr + 3] = (0.25, -0.20, 0.02)
+    time.sleep(0.6)
+    assert not robot.state()["holding_object"]
+
+
 def test_grasping_nothing_is_noticed(rig):
     _, robot = rig
     assert not robot.pick(0.20, 0.0, 0.016)["holding_object"]

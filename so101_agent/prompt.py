@@ -65,7 +65,8 @@ Robot calls raise an exception with an explanatory message when a motion is refu
 ## How to work
 
 - Look before you act, and look again after every step that matters: a grasp can miss, an object can slip, tilt or land somewhere \
-else. `holding_object` after closing tells you whether the jaws were stopped by something; when it is false, or when the picture \
+else. `holding_object` tells you whether something is keeping the jaws apart: `pick` reports it after the lift, and it turns false \
+as soon as the object slips out, so check it again before you set something down; when it is false, or when the picture \
 does not show what you expected, find out why and try again differently. Report the task as done only after a camera image confirms the result.
 - Keep the arm out of the camera's view when you need to see the table, and move above obstacles rather than through them: \
 objects you carry hang below the gripper.

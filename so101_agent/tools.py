@@ -196,7 +196,7 @@ class Toolbox:
         @tool(
             "pick",
             "Top-down grasp: open the gripper, approach from above, descend until the TCP is at height z, close, lift. "
-            "(x, y) is the centre of the object, width its size between the jaws. Check holding_object in the result.",
+            "(x, y) is the centre of the object, width its size between the jaws. holding_object in the result says whether the object is still in the gripper after the lift.",
             {
                 "type": "object",
                 "properties": {

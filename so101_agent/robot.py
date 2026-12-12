@@ -46,6 +46,12 @@ class Limits:
     box: dict = field(default_factory=lambda: {"x": [-0.10, 0.46], "y": [-0.40, 0.40]})
 
 
+# Top-down grasp: how far the fixed jaw stays clear of the object's side while descending, and how much
+# wider than the object the gripper opens. Generous, because the fingers lean over the object when the
+# gripper cannot point straight down (far reach), and the object's measured position is a few mm off.
+JAW_CLEARANCE = 0.008
+OPEN_EXTRA = 0.030
+
 POSES_DEG = {
     # arm folded on itself, safe to switch the motors off
     "rest": [0.0, -98.0, 95.0, 52.0, 0.0],
@@ -115,7 +121,7 @@ class Robot:
             "motors_on": self.backend.torque_on,
             "tcp": pose.as_dict(),
             "gripper_percent": round(float(gripper_to_percent(q[5])), 1),
-            "holding_object": self.holding,
+            "holding_object": self._still_holding(q),
             "jaw_yaw_deg": round(self.kin.jaw_yaw(q), 1),
             "joints_deg": {n: round(math.degrees(v), 1) for n, v in zip(JOINTS[:5], q)},
             "gripper_clearance_m": round(self.kin.lowest_point(q), 3),
@@ -124,6 +130,16 @@ class Robot:
         if health:
             out["health"] = health
         return out
+
+    def _still_holding(self, q: np.ndarray) -> bool:
+        """An object counts as held only while it keeps the jaws from reaching their commanded position.
+
+        After a grasp the jaws are commanded slightly further closed than where the object stopped them;
+        when they get there, the object has slipped out.
+        """
+        if self.holding and self._target is not None and q[5] - self._target[5] < math.radians(3.0):
+            self.holding = False
+        return self.holding
 
     # ------------------------------------------------------------------ power / stop
     def motors_on(self) -> dict:
@@ -322,14 +338,14 @@ class Robot:
             raise RobotError(f"The gripper can only grasp objects up to {MAX_GRASP_WIDTH * 1000:.0f} mm wide (requested {width * 1000:.0f} mm).")
         if yaw is not None:
             roll = self.roll_for_yaw(x, y, z, yaw)
-        self.gripper(width_to_percent(width + 0.022))
+        self.gripper(width_to_percent(min(MAX_GRASP_WIDTH, width + OPEN_EXTRA)))
         cur = self._current_target()
         try:
             q, pitch = self.kin.ik_auto(x, y, z, roll, seed=cur)
             # The fixed jaw is only 12 mm from the TCP: shift the hand so that it clears the object;
             # the moving jaw then pushes the object against the fixed jaw.
             axis = self.kin.jaw_axis(q)
-            shift = max(0.0, width / 2 - FIXED_JAW_OFFSET) + 0.004
+            shift = max(0.0, width / 2 - FIXED_JAW_OFFSET) + min(JAW_CLEARANCE, max(0.002, (MAX_GRASP_WIDTH - width) / 2))
             gx, gy = x - shift * axis[0], y - shift * axis[1]
             pitch = self.kin.ik_auto(gx, gy, z, roll, prefer=pitch, seed=cur)[1]
             z_above, pitch_above = self._approach(gx, gy, z, lift, pitch, roll, cur)
@@ -339,7 +355,8 @@ class Robot:
         self.move_to(gx, gy, z, pitch=pitch, roll=roll, speed=0.6, linear=True)
         grip = self.gripper(0.0, force)
         self.move_to(gx, gy, z_above, pitch=pitch_above, roll=roll, speed=0.6, linear=True)
-        return {**self.state(), **grip}
+        time.sleep(0.15)
+        return {**grip, **self.state()}  # holding_object as it is after the lift
 
     def _approach(self, x: float, y: float, z: float, lift: float, pitch: float, roll: float, seed: np.ndarray) -> tuple[float, float]:
         """Height and pitch of the point above (x, y, z) from which to descend.

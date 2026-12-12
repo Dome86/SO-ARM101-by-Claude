@@ -62,6 +62,7 @@
   .msg { max-width: 100%; }
   .msg.user { align-self: flex-end; background: #2b3345; border-radius: 12px 12px 2px 12px; padding: 8px 12px; max-width: 80%; white-space: pre-wrap; }
   .msg.text { white-space: pre-wrap; }
+  .msg.text code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; padding: 1px 4px; border-radius: 4px; background: rgba(255,255,255,0.08); }
   .msg.thinking { color: var(--muted); font-style: italic; border-left: 2px solid var(--line); padding-left: 10px; white-space: pre-wrap; }
   .msg.info { color: var(--muted); font-size: 12px; text-align: center; }
   .msg.error { color: #ffb4b6; background: #3a1a1c; border: 1px solid #6e2a2e; border-radius: 8px; padding: 8px 12px; white-space: pre-wrap; }
@@ -204,6 +205,16 @@ const act = (fn) => async (...a) => { try { await fn(...a); } catch (e) { addMsg
 const log = $('log');
 function scroll() { log.scrollTop = log.scrollHeight; }
 function addMsg(cls, text) { $('empty')?.remove(); const m = el('div', 'msg ' + cls, text); log.append(m); scroll(); return m; }
+// Fett und `Code` aus Claudes Antworten darstellen – ohne HTML einzufügen, nur über Textknoten.
+function addRich(cls, text) {
+  const m = addMsg(cls, '');
+  for (const part of String(text).split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/)) {
+    if (part.length > 4 && part.startsWith('**') && part.endsWith('**')) m.append(el('strong', null, part.slice(2, -2)));
+    else if (part.length > 2 && part.startsWith('`') && part.endsWith('`')) m.append(el('code', null, part.slice(1, -1)));
+    else if (part) m.append(document.createTextNode(part));
+  }
+  return m;
+}
 let openTools = [];
 function fmtArgs(input) {
   return Object.entries(input || {}).map(([k, v]) => `${k}=${typeof v === 'number' ? +v.toFixed(4) : JSON.stringify(v)}`).join(', ');
@@ -243,7 +254,7 @@ function addResult(ev) {
 function handle(ev) {
   switch (ev.type) {
     case 'user': addMsg('user', ev.text); break;
-    case 'text': addMsg('text', ev.text); break;
+    case 'text': addRich('text', ev.text); break;
     case 'thinking': addMsg('thinking', ev.text); break;
     case 'info': addMsg('info', ev.text); break;
     case 'error': addMsg('error', ev.text); break;
