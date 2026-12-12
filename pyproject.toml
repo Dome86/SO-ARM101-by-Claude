@@ -5,6 +5,7 @@ description = "Claude controls an SO-101 robot arm from typed instructions - in 
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "chess>=1.10",
     "claude-agent-sdk>=0.2",
     "fastapi>=0.110",
     "mujoco>=3.2",

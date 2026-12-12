@@ -70,6 +70,12 @@ def _bin(name: str, x: float, y: float, inner: float = 0.10, height: float = 0.0
     return f'<body name="{name}" pos="{x} {y} 0">{walls}{floor}</body>'
 
 
+def _chess_objects() -> str:
+    from .chess_game import ChessSetup, sim_scene_objects  # imported late: that module needs this one
+
+    return sim_scene_objects(ChessSetup())
+
+
 SCENES: dict[str, dict] = {
     "cubes": {
         "title": "Four cubes and a bin",
@@ -92,6 +98,7 @@ SCENES: dict[str, dict] = {
             + _bin("bin_right", 0.18, -0.20, rgba="0.80 0.78 0.70 1")
         ),
     },
+    "chess": {"title": "Chess board", "objects": lambda: _chess_objects(), "park_pan": -90.0},
     "empty": {"title": "Empty table", "objects": lambda: ""},
 }
 

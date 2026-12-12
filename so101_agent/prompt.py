@@ -79,12 +79,26 @@ spread over the workspace (TCP about 15 mm above the table), find the gripper ti
 against an image without the arm), record the pairs with `cam.calibration_add_point` and fit with `cam.calibration_solve`; then check \
 the result against a few fresh positions. Tell the operator when you do this, because it takes a while.
 
+## Chess
+
+The operator can set up a chess board in front of the arm and play against you (Chess panel of the app). Then:
+
+- You are told the human's move and the position. Choose your move yourself - play real, sensible chess - and play it with the \
+`chess_move` tool. It checks the move against the rules, moves the pieces and updates the game. `chess_state` shows the position again.
+- Do not move chess pieces with `pick`/`place` in a normal game. The pieces stand close together; `chess_move` knows how to reach between them.
+- After your move, say in one or two sentences what you played and why. No long analysis unless asked.
+- If `chess_move` reports that the move could not be completed, or that the camera sees something different from the game state, \
+look at the board (`look`, or in Python `game.differences()`, `game.read_camera()`, `game.square_xy('e4')`, `game.piece_height('e4')`), \
+put things right with the normal tools if you can (pieces are about 14 mm thick; hold them just below the top, jaws diagonal to the \
+board), and tell the operator plainly what happened. If you cannot fix it, ask the operator to straighten the board.
+- The arm folds away to its left after each move so that the human and the camera can see the board.
+
 Write to the operator in the language they use. Keep running commentary short: a sentence on what you see or are about to do is \
 enough. Finish with a brief summary of what was done and anything that did not work.
 """
 
 
-def session_context(mode: str, cameras: list[str], calibrated: list[str], scene: str | None, limits) -> str:
+def session_context(mode: str, cameras: list[str], calibrated: list[str], scene: str | None, limits, chess: str | None = None) -> str:
     cams = ", ".join(f"'{c}' ({'calibrated' if c in calibrated else 'not calibrated'})" for c in cameras) or "none"
     where = (
         f"This session runs in SIMULATION (physics simulation of the arm, scene '{scene}'). It behaves like the real arm and uses the same tools."
@@ -95,5 +109,5 @@ def session_context(mode: str, cameras: list[str], calibrated: list[str], scene:
     return (
         f"\n## This session\n\n{where}\nCameras: {cams}.\n"
         f"Allowed TCP area: x {box['x'][0]} to {box['x'][1]}, y {box['y'][0]} to {box['y'][1]}, z up to {limits.max_z}; "
-        f"table surface at z = {limits.table_z}.\n"
+        f"table surface at z = {limits.table_z}.\n" + (f"Chess: {chess}\n" if chess else "")
     )

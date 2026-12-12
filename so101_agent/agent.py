@@ -33,11 +33,11 @@ log = logging.getLogger(__name__)
 
 
 class AgentSession:
-    def __init__(self, cfg: Config, robot: Robot, calibration: CameraCalibration, emit: Callable[[dict], None]):
-        self.cfg, self.robot, self.calibration = cfg, robot, calibration
+    def __init__(self, cfg: Config, robot: Robot, calibration: CameraCalibration, emit: Callable[[dict], None], chess=None):
+        self.cfg, self.robot, self.calibration, self.chess = cfg, robot, calibration, chess
         self._loop = asyncio.get_running_loop()
         self._emit_now = emit
-        self.toolbox = Toolbox(robot, calibration, self.emit)
+        self.toolbox = Toolbox(robot, calibration, self.emit, chess)
         self._server, self._tool_names = self.toolbox.build()
         self._client: ClaudeSDKClient | None = None
         self._client_key: tuple | None = None
@@ -55,13 +55,14 @@ class AgentSession:
         self._loop.call_soon_threadsafe(self._emit_now, event)
 
     # ------------------------------------------------------------------ public
-    def start_task(self, prompt: str, model: str, effort: str) -> None:
+    def start_task(self, prompt: str, model: str, effort: str, display: str | None = None) -> None:
+        """Hand Claude a task. `display` is what the log shows instead of the full prompt."""
         if self.running:
             raise RuntimeError("A task is already running.")
         if self.robot.stop_event.is_set():
             raise RuntimeError("STOP is active. Release it first.")
         self.running = True
-        self.emit({"type": "user", "text": prompt})
+        self.emit({"type": "user", "text": display or prompt})
         self.emit({"type": "status", "running": True})
         self._queue.put_nowait(("task", prompt, model, effort))
 
@@ -105,8 +106,15 @@ class AgentSession:
         workdir = Path(self.cfg.data_dir) / "agent"
         workdir.mkdir(parents=True, exist_ok=True)
         b = self.robot.backend
+        chess = None
+        if self.chess is not None and self.chess.active:
+            g = self.chess.setup
+            chess = (
+                f"a board with {g.square * 1000:.0f} mm squares lies in front of the arm (nearest edge at x = {g.x0}); "
+                f"captured pieces go into the box at x = {g.bin[0]}, y = {g.bin[1]}. The board camera is '{g.camera}'."
+            )
         context = session_context(
-            b.name, b.camera_names, [c for c in b.camera_names if self.calibration.has(c)], getattr(b, "scene", None), self.robot.limits
+            b.name, b.camera_names, [c for c in b.camera_names if self.calibration.has(c)], getattr(b, "scene", None), self.robot.limits, chess
         )
         return ClaudeAgentOptions(
             system_prompt=SYSTEM_PROMPT + context,

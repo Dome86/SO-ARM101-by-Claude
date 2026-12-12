@@ -10,7 +10,7 @@ model = "claude-opus-5-5"   # claude-opus-5-5, claude-fable-5-2, claude-sonnet-5
 effort = "medium"           # low, medium, high, xhigh
 
 [sim]
-scene = "cubes"             # cubes, sort, empty
+scene = "cubes"             # cubes, sort, chess, empty
 
 [real]
 port = "/dev/tty.usbmodemXXXX"   # serial port of the follower arm (lerobot-find-port)
@@ -32,6 +32,19 @@ auto_park_s = 45                 # fold the idle, extended arm back after this m
 # Fine trim of the joint angles in degrees, in case the digital twin deviates from the real arm.
 # [real.offsets_deg]
 # elbow_flex = 0.0
+
+# Chess on the real arm (in the simulation simply load the scene "Chess board").
+# The board lies square in front of the robot, the robot's own pieces nearest to the base.
+# [chess]
+# enabled = true
+# square = 0.030            # size of a square (m); about 30 mm is what the SO-101 can handle
+# x0 = 0.125                # distance from the middle of the base to the nearest edge of the playing area (m)
+# y0 = 0.0                  # centre line of the board (0 = straight in front of the base)
+# surface_z = 0.0           # height of the playing surface above the table (thickness of the board)
+# piece_diameter = 0.014    # thickness of the pieces where the gripper holds them, 8 mm below the top
+# heights = { P = 0.024, N = 0.030, B = 0.030, R = 0.030, Q = 0.034, K = 0.038 }
+# bin = [0.20, -0.215]      # middle of the box for captured pieces
+# camera = "top"            # calibrated camera that looks at the board from above
 
 [limits]
 max_speed_deg_s = 70      # peak joint speed; for the first trials on the real arm e.g. 40

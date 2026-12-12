@@ -93,6 +93,20 @@
   #lightbox img { max-width: 90vw; max-height: 84vh; display: block; }
   #calimg { max-width: 100%; cursor: crosshair; border-radius: 8px; display: block; }
   ol.steps { margin: 6px 0 10px 18px; padding: 0; color: var(--muted); }
+  .chess { display: grid; grid-template-columns: minmax(200px, 264px) 1fr; gap: 14px; align-items: start; }
+  .board { display: grid; grid-template-columns: repeat(8, 1fr); grid-template-rows: repeat(8, 1fr); aspect-ratio: 1; border: 2px solid #3b2f25; border-radius: 4px; overflow: hidden; user-select: none; }
+  .board .sq { position: relative; min-height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; font-size: clamp(18px, 2.3vw, 27px); line-height: 1; cursor: default; }
+  .board .sq.l { background: #c9c2a4; } .board .sq.d { background: #5d8a5b; }
+  .board .sq.w { color: #fff; text-shadow: 0 0 2px #000, 0 1px 2px #000; } .board .sq.b { color: #15161a; text-shadow: 0 0 1px #fff8; }
+  .board .sq.can { cursor: pointer; }
+  .board .sq.sel { box-shadow: inset 0 0 0 3px var(--accent); }
+  .board .sq.last { box-shadow: inset 0 0 0 3px #f0b34a99; }
+  .board .sq.target::after { content: ""; width: 28%; height: 28%; border-radius: 50%; background: #0006; position: absolute; }
+  .board .sq.target.w::after, .board .sq.target.b::after { width: 86%; height: 86%; background: none; border: 3px solid #0006; }
+  .board .sq small { position: absolute; left: 2px; bottom: 1px; font: 9px var(--mono); color: #0007; text-shadow: none; }
+  .chess .side { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  #chessstatus { font-weight: 600; }
+  #chessmoves { font: 12px var(--mono); color: var(--muted); max-height: 86px; overflow-y: auto; }
   @media (max-width: 900px) { main { grid-template-columns: 1fr; } .left { border-right: 0; } }
 </style>
 </head>
@@ -137,6 +151,27 @@
       <div class="row">
         <select id="scene"></select>
         <button id="simreset">Reset scene</button>
+      </div>
+    </div>
+
+    <div class="card" id="chesscard" hidden>
+      <h2>Chess</h2>
+      <div class="chess">
+        <div class="board" id="board"></div>
+        <div class="side">
+          <div id="chessstatus">No game yet.</div>
+          <div id="chessnote" class="warn"></div>
+          <div class="row">
+            <select id="chesshuman" title="Your colour in the next game"><option value="white">I play white</option><option value="black">I play black</option></select>
+            <button id="chessnew">New game</button>
+          </div>
+          <div class="row">
+            <button id="chessdetect" hidden title="Make your move on the board, then press this: the camera reads it">I have moved</button>
+            <button id="chessgo" hidden title="Start Claude's turn again after an interruption">Let Claude move</button>
+          </div>
+          <div class="hint" id="chesshelp"></div>
+          <div id="chessmoves"></div>
+        </div>
       </div>
     </div>
 
@@ -266,7 +301,7 @@ function handle(ev) {
     case 'state': setState(ev); break;
   }
 }
-function setRunning(r) { running = r; document.body.classList.toggle('running', r); $('send').disabled = r; $('new').disabled = r; }
+function setRunning(r) { running = r; document.body.classList.toggle('running', r); $('send').disabled = r; $('new').disabled = r; $('chessnew').disabled = r; if (state) setChess(state.chess); }
 
 // ---------------------------------------------------------------- state
 function setState(s) {
@@ -286,8 +321,62 @@ function setState(s) {
   $('motors').textContent = r.motors_on ? 'Motors off' : 'Motors on';
   $('motors').classList.toggle('on', !!r.motors_on);
   $('joints').textContent = Object.entries(r.joints_deg || {}).map(([k, v]) => `${k.replace('shoulder_', 's_').replace('_flex', '').replace('wrist_', 'w_')} ${v.toFixed(0)}°`).join('  ·  ');
+  setChess(s.chess);
   const a = s.agent || {};
   $('cost').textContent = a.cost_usd ? `Cost of this conversation: $${a.cost_usd.toFixed(2)}` : '';
+}
+
+// ---------------------------------------------------------------- chess
+const GLYPH = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
+let chess = null, chessFrom = null, chessKey = '';
+function setChess(c) {
+  chess = c && c.available ? c : null;
+  $('chesscard').hidden = !chess;
+  if (!chess) return;
+  const mine = chess.robot_plays === 'white' ? 'black' : 'white';
+  let status = 'No game yet. Switch the motors on and press “New game”.';
+  if (chess.active) {
+    if (chess.result) status = 'Game over: ' + chess.result;
+    else if (chess.humans_turn) status = `Your move (${mine})` + (chess.in_check ? ' – you are in check' : '');
+    else status = running ? 'Claude is thinking and moving …' : 'Claude’s turn';
+  }
+  $('chessstatus').textContent = status;
+  $('chessnote').textContent = chess.note || (chess.vision === false ? 'The camera sees something different from the game state. Check the board.' : '');
+  $('chessmoves').textContent = chess.moves_san || '';
+  $('chessgo').hidden = !(chess.active && chess.robots_turn && !running);
+  $('chessdetect').hidden = !(info && info.mode === 'real');
+  $('chessdetect').disabled = !(chess.active && chess.humans_turn && !running);
+  $('chesshelp').textContent = !chess.active ? '' : info && info.mode === 'sim'
+    ? 'Click one of your pieces, then the target square. In the simulation a virtual hand moves the piece.'
+    : 'Make your move on the real board, then press “I have moved” – or click the move here.';
+  const key = JSON.stringify([chess.fen, chess.active, chess.robot_plays, chessFrom, running, chess.last_move]);
+  if (key === chessKey) return;
+  chessKey = key;
+  const canMove = chess.active && chess.humans_turn && !running;
+  const targets = new Set(chessFrom ? chess.legal_moves.filter((m) => m.startsWith(chessFrom)).map((m) => m.slice(2, 4)) : []);
+  const board = $('board'); board.replaceChildren();
+  for (let row = 0; row < 8; row++) for (let col = 0; col < 8; col++) {
+    // your own side is at the bottom
+    const file = mine === 'white' ? col : 7 - col, rank = mine === 'white' ? 7 - row : row;
+    const name = 'abcdefgh'[file] + (rank + 1), piece = chess.pieces[name];
+    const sq = el('div', 'sq ' + ((file + rank) % 2 ? 'l' : 'd'));
+    if (piece) { sq.textContent = GLYPH[piece.toLowerCase()]; sq.classList.add(piece === piece.toUpperCase() ? 'w' : 'b'); }
+    if (col === 0 || row === 7) sq.append(el('small', null, (row === 7 ? 'abcdefgh'[file] : '') + (col === 0 ? rank + 1 : '')));
+    const own = piece && (piece === piece.toUpperCase()) === (mine === 'white');
+    if (chess.last_move && (chess.last_move.slice(0, 2) === name || chess.last_move.slice(2, 4) === name)) sq.classList.add('last');
+    if (name === chessFrom) sq.classList.add('sel');
+    if (targets.has(name)) sq.classList.add('target', 'can');
+    if (canMove && own && chess.legal_moves.some((m) => m.startsWith(name))) sq.classList.add('can');
+    sq.onclick = act(async () => {
+      if (!canMove) return;
+      if (chessFrom && targets.has(name)) {
+        const uci = chessFrom + name; chessFrom = null;
+        const promo = chess.legal_moves.includes(uci + 'q') ? 'q' : '';
+        await api('/api/chess/move', { uci: uci + promo, model: $('model').value, effort: $('effort').value });
+      } else { chessFrom = own && name !== chessFrom ? name : null; chessKey = ''; setChess(chess); }
+    });
+    board.append(sq);
+  }
 }
 
 // ---------------------------------------------------------------- cameras
@@ -324,6 +413,13 @@ $('rest').onclick = act(() => api('/api/pose', { name: 'rest' }));
 $('simreset').onclick = act(() => api('/api/sim/reset', { scene: $('scene').value }));
 $('scene').onchange = $('simreset').onclick;
 $('new').onclick = act(() => api('/api/new', {}));
+const chessOpts = () => ({ model: $('model').value, effort: $('effort').value });
+$('chessnew').onclick = act(async () => {
+  $('chessnew').disabled = true; chessFrom = null;
+  try { await api('/api/chess/new', { human: $('chesshuman').value, ...chessOpts() }); } finally { $('chessnew').disabled = false; }
+});
+$('chessdetect').onclick = act(() => api('/api/chess/move', chessOpts()));
+$('chessgo').onclick = act(() => api('/api/chess/go', chessOpts()));
 $('task').onsubmit = act(async (e) => {
   e.preventDefault();
   const prompt = $('prompt').value.trim(); if (!prompt || running) return;

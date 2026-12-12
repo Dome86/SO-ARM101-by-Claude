@@ -43,7 +43,8 @@ class SimBackend(Backend):
         self.data = mujoco.MjData(self.model)
         self._qadr = np.array([self.model.joint(j).qposadr[0] for j in JOINTS])
         self._act = np.array([self.model.actuator(j).id for j in JOINTS])
-        self._rest = np.radians([0.0, -98.0, 95.0, 52.0, 0.0, 0.0])
+        park_pan = SCENES[scene].get("park_pan", 0.0) if scene else 0.0  # some scenes need the space in front of the base
+        self._rest = np.radians([park_pan, -98.0, 95.0, 52.0, 0.0, 0.0])
         self.data.qpos[self._qadr] = self._rest
         self.data.ctrl[self._act] = self._rest
         mujoco.mj_forward(self.model, self.data)
@@ -187,12 +188,26 @@ class SimBackend(Backend):
         r = flip @ rot.T
         return k @ np.column_stack([r, -r @ pos])
 
+    def _free_bodies(self) -> list[int]:
+        m = self.model
+        return [i for i in range(m.nbody) if m.body_jntnum[i] == 1 and m.jnt_type[m.body_jntadr[i]] == mujoco.mjtJoint.mjJNT_FREE]
+
     def object_positions(self) -> dict[str, list[float]]:
-        """Ground-truth object positions (for tests; the agent does not get these)."""
-        out = {}
+        """Ground-truth positions of all loose objects (for tests and the simulated "human hand")."""
         with self._lock:
-            for i in range(self.model.nbody):
-                b = self.model.body(i)
-                if b.name.startswith("cube"):
-                    out[b.name] = [round(float(v), 4) for v in self.data.xpos[i]]
-        return out
+            return {self.model.body(i).name: [round(float(v), 4) for v in self.data.xpos[i]] for i in self._free_bodies()}
+
+    def set_object_pose(self, name: str, x: float, y: float, z: float, yaw: float = 0.0) -> None:
+        """Put a loose object somewhere, upright and at rest (the simulated "human hand")."""
+        self.set_object_poses({name: (x, y, z, yaw)})
+
+    def set_object_poses(self, poses: dict[str, tuple]) -> None:
+        """Move several objects at once (so that they never overlap half-way through)."""
+        with self._lock:
+            for name, (x, y, z, *rest) in poses.items():
+                yaw = rest[0] if rest else 0.0
+                joint = self.model.body(name).jntadr[0]
+                adr, vadr = self.model.jnt_qposadr[joint], self.model.jnt_dofadr[joint]
+                self.data.qpos[adr : adr + 7] = [x, y, z, np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]
+                self.data.qvel[vadr : vadr + 6] = 0.0
+            mujoco.mj_forward(self.model, self.data)

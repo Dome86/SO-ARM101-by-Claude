@@ -57,6 +57,8 @@ POSES_DEG = {
     "rest": [0.0, -98.0, 95.0, 52.0, 0.0],
     # folded back so that the cameras have a free view of the table
     "home": [0.0, -75.0, 60.0, 80.0, 0.0],
+    # like home, but turned to the robot's left: the area in front of the base is completely free
+    "side": [-90.0, -75.0, 60.0, 80.0, 0.0],
 }
 
 
@@ -72,6 +74,10 @@ class Robot:
         self._target: np.ndarray | None = None
         self._grip_force = self.limits.default_grip_force
         self.holding = False
+        self._held_offset: float | None = None  # how far the centre of the held object is from the TCP, towards the fixed jaw
+        # shoulder_pan (deg) of the folded poses 'home' and 'rest'. -90 folds the arm to the robot's left,
+        # which keeps it off something that lies in front of the base (a chess board).
+        self.park_pan = 0.0
         self.moving_time = 0.0  # seconds spent moving (for the task summary)
         self.last_motion_end = time.monotonic()
         self.busy = False
@@ -93,7 +99,7 @@ class Robot:
         if time.monotonic() - self.last_motion_end < idle_s:
             return False
         q = self.joints()[:5]
-        folded = any(float(np.max(np.abs(q - np.radians(p)))) < math.radians(12.0) for p in POSES_DEG.values())
+        folded = any(float(np.max(np.abs(q - self._pose(name)))) < math.radians(12.0) for name in POSES_DEG)
         if folded:
             return False
         try:
@@ -225,11 +231,17 @@ class Robot:
             # the pitch cannot be kept all the way (e.g. lifting high): let it change gradually
             return self.move_to(*target, pitch=None, roll=pose.roll, speed=speed, linear=True)
 
+    def _pose(self, name: str) -> np.ndarray:
+        deg = list(POSES_DEG[name])
+        if name in ("home", "rest"):
+            deg[0] = self.park_pan
+        return np.radians(deg)
+
     def go_pose(self, name: str, speed: float = 1.0) -> dict:
         if name not in POSES_DEG:
             raise RobotError(f"unknown pose {name!r}; available: {', '.join(POSES_DEG)}")
         cur = self._current_target()
-        goal = np.r_[np.radians(POSES_DEG[name]), cur[5]]
+        goal = np.r_[self._pose(name), cur[5]]
         lo, hi = self.kin.limits[:5, 0] + 0.03, self.kin.limits[:5, 1] - 0.03
         goal[:5] = np.clip(goal[:5], lo, hi)
         path = [goal]
@@ -312,40 +324,52 @@ class Robot:
         return self.gripper(0.0, force)
 
     # ------------------------------------------------------------------ convenience
-    def roll_for_yaw(self, x: float, y: float, z: float, yaw: float) -> float:
+    def roll_for_yaw(self, x: float, y: float, z: float, yaw: float, pitch: float = 90.0) -> float:
         """Wrist roll (deg) at which the jaws close along the table direction `yaw` (deg) for a grasp at (x, y, z).
 
         yaw is measured in the table plane from the x axis towards the y axis. The jaws are symmetric,
         so yaw and yaw + 180 are the same grasp; the smaller wrist rotation is returned.
         """
         try:
-            q0, pitch = self.kin.ik_auto(x, y, z, 0.0)
+            q0, pitch = self.kin.ik_auto(x, y, z, 0.0, prefer=pitch)
             base = self.kin.jaw_yaw(q0)
             sign = 1.0 if ((self.kin.jaw_yaw(self.kin.ik(x, y, z, pitch, 10.0, q0)) - base + 180.0) % 360.0 - 180.0) > 0 else -1.0
         except KinematicsError as e:
             raise RobotError(str(e)) from None
         return sign * ((yaw - base + 90.0) % 180.0 - 90.0)
 
-    def pick(self, x: float, y: float, z: float = 0.016, width: float = 0.03, roll: float = 0.0, force: float | None = None, lift: float = 0.05, yaw: float | None = None) -> dict:
+    def pick(self, x: float, y: float, z: float = 0.016, width: float = 0.03, roll: float = 0.0, force: float | None = None, lift: float = 0.05, yaw: float | None = None, clearance: float | None = None, pitch: float = 90.0, jaw_offset: float | None = None) -> dict:
         """Top-down grasp of an object whose centre is at (x, y) and that is `width` wide between the jaws.
 
         Opens the gripper a little wider than the object, approaches from above, descends until
         the TCP is at height z, closes and lifts by `lift`. The jaws close along the table direction
         `yaw` (deg, from the x axis towards y) if given, otherwise as set by the wrist `roll`.
         Check `holding_object` in the result.
+
+        clearance: gap (m) left between each jaw and the object while descending. The default is generous;
+        pass a small value (e.g. 0.005) for objects that stand close to others and whose position is known well.
+        pitch: preferred gripper pitch (deg); the feasible pitch closest to it is used.
+        jaw_offset: distance (m) from the TCP to where the fixed jaw touches this object, if known precisely
+                    (it depends on how deep the object sits between the jaws). place() then puts the centre
+                    of the object, not the TCP, on its target.
         """
         if width > MAX_GRASP_WIDTH:
             raise RobotError(f"The gripper can only grasp objects up to {MAX_GRASP_WIDTH * 1000:.0f} mm wide (requested {width * 1000:.0f} mm).")
         if yaw is not None:
-            roll = self.roll_for_yaw(x, y, z, yaw)
-        self.gripper(width_to_percent(min(MAX_GRASP_WIDTH, width + OPEN_EXTRA)))
+            roll = self.roll_for_yaw(x, y, z, yaw, pitch)
+        opening = width + OPEN_EXTRA if clearance is None else width + 2 * clearance
+        side = JAW_CLEARANCE if clearance is None else clearance
+        self.gripper(width_to_percent(min(MAX_GRASP_WIDTH, opening)))
         cur = self._current_target()
         try:
-            q, pitch = self.kin.ik_auto(x, y, z, roll, seed=cur)
+            q, pitch = self.kin.ik_auto(x, y, z, roll, prefer=pitch, seed=cur)
             # The fixed jaw is only 12 mm from the TCP: shift the hand so that it clears the object;
             # the moving jaw then pushes the object against the fixed jaw.
             axis = self.kin.jaw_axis(q)
-            shift = max(0.0, width / 2 - FIXED_JAW_OFFSET) + min(JAW_CLEARANCE, max(0.002, (MAX_GRASP_WIDTH - width) / 2))
+            if clearance is None:
+                shift = max(0.0, width / 2 - FIXED_JAW_OFFSET) + min(side, max(0.002, (MAX_GRASP_WIDTH - width) / 2))
+            else:  # exact: the fixed jaw passes `clearance` from the object's side (negative shift for thin objects)
+                shift = width / 2 - (FIXED_JAW_OFFSET if jaw_offset is None else jaw_offset) + side
             gx, gy = x - shift * axis[0], y - shift * axis[1]
             pitch = self.kin.ik_auto(gx, gy, z, roll, prefer=pitch, seed=cur)[1]
             z_above, pitch_above = self._approach(gx, gy, z, lift, pitch, roll, cur)
@@ -356,7 +380,9 @@ class Robot:
         grip = self.gripper(0.0, force)
         self.move_to(gx, gy, z_above, pitch=pitch_above, roll=roll, speed=0.6, linear=True)
         time.sleep(0.15)
-        return {**grip, **self.state()}  # holding_object as it is after the lift
+        state = self.state()
+        self._held_offset = jaw_offset - width / 2 if (jaw_offset is not None and state["holding_object"]) else None
+        return {**grip, **state}  # holding_object as it is after the lift
 
     def _approach(self, x: float, y: float, z: float, lift: float, pitch: float, roll: float, seed: np.ndarray) -> tuple[float, float]:
         """Height and pitch of the point above (x, y, z) from which to descend.
@@ -372,25 +398,38 @@ class Robot:
                 last = e
         raise last
 
-    def place(self, x: float, y: float, z: float = 0.018, roll: float | None = None, lift: float = 0.05, release: float | None = None, yaw: float | None = None) -> dict:
+    def place(self, x: float, y: float, z: float = 0.018, roll: float | None = None, lift: float = 0.05, release: float | None = None, yaw: float | None = None, pitch: float = 90.0) -> dict:
         """Carry the held object to (x, y), lower the TCP to z, open the gripper and retreat upwards.
+
+        If the object was taken with pick(..., jaw_offset=...), (x, y) is where its centre ends up: the object
+        sits against the fixed jaw, not at the TCP, and that offset is allowed for.
 
         yaw: table direction (deg) along which the jaws should point at release, e.g. to align a box.
         release: gripper opening in percent after letting go (default: about 25 mm wider than before).
+        pitch: preferred gripper pitch (deg). An object stands upright only if it is set down at the pitch
+               at which it was grasped.
         """
         cur = self._current_target()
         if yaw is not None:
-            roll = self.roll_for_yaw(x, y, z, yaw)
+            roll = self.roll_for_yaw(x, y, z, yaw, pitch)
         elif roll is None:
             roll = math.degrees(cur[4])
         self._check_target(x, y, z)
         try:
-            pitch = self.kin.ik_auto(x, y, z, roll, seed=cur)[1]
+            q, pitch = self.kin.ik_auto(x, y, z, roll, prefer=pitch, seed=cur)
+            if self._held_offset is not None and self._still_holding(self.joints()):
+                axis, off = self.kin.jaw_axis(q), self._held_offset
+                try:
+                    pitch = self.kin.ik_auto(x + off * axis[0], y + off * axis[1], z, roll, prefer=pitch, seed=cur)[1]
+                    x, y = x + off * axis[0], y + off * axis[1]
+                except KinematicsError:
+                    pass  # at the very edge of the reach: do without the correction of a few millimetres
             z_above, pitch_above = self._approach(x, y, z, lift, pitch, roll, cur)
         except KinematicsError as e:
             raise RobotError(str(e)) from None
         self.move_to(x, y, z_above, pitch=pitch_above, roll=roll)
         self.move_to(x, y, z, pitch=pitch, roll=roll, speed=0.5, linear=True)
+        self._held_offset = None
         now = gripper_to_percent(self.joints()[5])
         self.gripper(release if release is not None else min(100.0, now + 16.0))
         self.move_to(x, y, z_above, pitch=pitch_above, roll=roll, speed=0.6, linear=True)

@@ -85,6 +85,9 @@ class Kinematics:
         self._table_geom = self.model.geom("table").id
         self._base_body = self.model.body("base").id
         self._shoulder_body = self.model.body("shoulder").id
+        # the hand (with its camera) must not run into the fixed part of the arm
+        self._hand_bodies = {self.model.body(n).id for n in ("gripper", "wrist_camera_mount", "wrist_camera", "moving_jaw_so101_v1")}
+        self._trunk_bodies = {self.model.body(n).id for n in ("base", "shoulder", "upper_arm")}
 
     # ---------------------------------------------------------------- forward
     def _set(self, q: np.ndarray) -> None:
@@ -109,6 +112,12 @@ class Kinematics:
         with self._lock:
             self._set(np.asarray(q, dtype=float))
             return self.data.site_xmat[self._site].reshape(3, 3)[:, 2].copy()
+
+    def tcp_frame(self, q: np.ndarray) -> np.ndarray:
+        """Orientation of the gripper (3x3, columns = its axes in the robot frame; the third is the jaw axis)."""
+        with self._lock:
+            self._set(np.asarray(q, dtype=float))
+            return self.data.site_xmat[self._site].reshape(3, 3).copy()
 
     def jaw_yaw(self, q: np.ndarray) -> float:
         """Yaw (deg, in the table plane) of the axis along which the jaws close."""
@@ -206,6 +215,13 @@ class Kinematics:
                     continue
                 g1, g2 = int(c.geom1), int(c.geom2)
                 if self._table_geom not in (g1, g2):
+                    b1, b2 = int(self.model.geom_bodyid[g1]), int(self.model.geom_bodyid[g2])
+                    if (b1 in self._hand_bodies and b2 in self._trunk_bodies) or (b2 in self._hand_bodies and b1 in self._trunk_bodies):
+                        hand, trunk = (b1, b2) if b1 in self._hand_bodies else (b2, b1)
+                        return (
+                            f"the {self.model.body(hand).name.split('_so101')[0]} would hit the arm's own {self.model.body(trunk).name}. "
+                            "Use a position further from the base, or a different roll or pitch."
+                        )
                     continue
                 other = g2 if g1 == self._table_geom else g1
                 body = int(self.model.geom_bodyid[other])

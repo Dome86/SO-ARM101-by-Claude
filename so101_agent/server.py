@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from .agent import AgentSession
 from .backends.base import Backend
 from .backends.sim import SimBackend
+from .chess_game import ChessError, ChessGame, ChessSetup
 from .config import EFFORTS, MODELS, Config
 from .model import SCENES
 from .robot import Robot, RobotError
@@ -48,6 +49,7 @@ class App:
         self.robot: Robot | None = None
         self.calibration = CameraCalibration(cfg.calibration_file)
         self.agent: AgentSession | None = None
+        self.chess: ChessGame | None = None
         self.sockets: set[WebSocket] = set()
         self.backlog: list[dict] = []
         self.calibration_step = 0
@@ -56,12 +58,32 @@ class App:
         self.backend.connect()
         self.robot = Robot(self.backend, self.cfg.limits)
         self._sim_calibration()
-        self.agent = AgentSession(self.cfg, self.robot, self.calibration, self.broadcast)
+        options = {k: v for k, v in self.cfg.chess.items() if k != "enabled"}
+        if "bin" in options:
+            options["bin"] = tuple(options["bin"])
+        try:
+            setup = ChessSetup(**options)
+        except TypeError as e:
+            raise SystemExit(f"config.toml: unknown entry in [chess]: {e}") from None
+        self.chess = ChessGame(self.robot, setup, self.calibration, self.backend if isinstance(self.backend, SimBackend) else None)
+        self.apply_scene()
+        self.agent = AgentSession(self.cfg, self.robot, self.calibration, self.broadcast, self.chess)
 
     def _sim_calibration(self) -> None:
         if isinstance(self.backend, SimBackend):  # simulated cameras are known exactly
             for cam in ("top", "side"):
                 self.calibration.set_projection(cam, self.backend.camera_projection(cam), self.cfg.limits.table_z)
+
+    def apply_scene(self) -> None:
+        """With a chess board in front of the base, the arm folds away to its left instead of forwards."""
+        self.robot.park_pan = -90.0 if self.chess_available else 0.0
+
+    @property
+    def chess_available(self) -> bool:
+        """In the simulation the chess scene must be loaded; on the real arm chess is switched on in config.toml."""
+        if isinstance(self.backend, SimBackend):
+            return self.backend.scene == "chess"
+        return bool(self.cfg.chess.get("enabled"))
 
     @property
     def ui_cameras(self) -> list[str]:
@@ -94,6 +116,7 @@ class App:
             "busy": self.robot.busy,
             "agent": {"running": self.agent.running, "turns": self.agent.turns, "cost_usd": round(self.agent.total_cost, 4)},
             "scene": getattr(self.backend, "scene", None),
+            "chess": {"available": True, **self.chess.state()} if self.chess_available else {"available": False},
         }
 
 
@@ -232,6 +255,8 @@ def create_app(cfg: Config) -> FastAPI:
             raise HTTPException(400, str(e)) from None
         ctx.robot._target = None
         ctx.robot.holding = False
+        ctx.chess.stop()
+        ctx.apply_scene()
         ctx._sim_calibration()
         if was_on:
             await asyncio.to_thread(ctx.robot.motors_on)
@@ -258,6 +283,78 @@ def create_app(cfg: Config) -> FastAPI:
     async def new_conversation():
         require_idle()
         ctx.agent.new_conversation()
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ chess
+    def chess_call(fn, *args):
+        async def run():
+            try:
+                return await asyncio.to_thread(fn, *args)
+            except (ChessError, RobotError) as e:
+                raise HTTPException(409, str(e)) from None
+
+        return run()
+
+    def require_chess() -> None:
+        if not ctx.chess_available:
+            hint = "Load the scene “Chess board” first." if cfg.mode == "sim" else "Set enabled = true under [chess] in config.toml."
+            raise HTTPException(409, f"Chess is not set up. {hint}")
+
+    def claude_to_move(body: dict, human_san: str | None) -> None:
+        """Start Claude's turn. Raises RuntimeError if it cannot start (STOP active, task running)."""
+        model, effort = body.get("model") or cfg.model, body.get("effort") or cfg.effort
+        if model not in MODELS or effort not in EFFORTS:
+            model, effort = cfg.model, cfg.effort
+        said = f"I played {human_san}." if human_san else "Your move."
+        prompt = (
+            f"[Chess] {'The human played ' + human_san + '.' if human_san else 'It is your move.'}\n{ctx.chess.describe()}\n"
+            "Choose your move and play it with the chess_move tool, then say in one or two sentences what you played and why."
+        )
+        ctx.agent.start_task(prompt, model, effort, display=f"♟ {said}")
+
+    @app.post("/api/chess/new")
+    async def chess_new(body: dict):
+        require_idle()
+        require_chess()
+        human = str(body.get("human", "white"))
+        state = await chess_call(ctx.chess.new_game, human)
+        ctx.broadcast({"type": "info", "text": f"New chess game: you play {human}, Claude plays {state['robot_plays']}.", "t": time.time()})
+        if state["robots_turn"]:
+            try:
+                claude_to_move(body, None)
+            except RuntimeError as e:
+                raise HTTPException(409, str(e)) from None
+        return state
+
+    @app.post("/api/chess/move")
+    async def chess_move(body: dict):
+        """The human's move: given as text (in the simulation a simulated hand then moves the piece), or read from the camera."""
+        require_idle()
+        require_chess()
+        out = await chess_call(ctx.chess.human_move, (str(body["uci"]) if body.get("uci") else None))
+        state = ctx.chess.state()
+        if state["result"]:
+            ctx.broadcast({"type": "info", "text": f"You played {out['played']}. Game over: {state['result']}.", "t": time.time()})
+        else:
+            try:
+                claude_to_move(body, out["played"])
+            except RuntimeError as e:  # the move counts; Claude can be started later with "Let Claude move"
+                ctx.broadcast({"type": "info", "text": f"You played {out['played']}. Claude could not start: {e}", "t": time.time()})
+        return {**out, "state": state}
+
+    @app.post("/api/chess/go")
+    async def chess_go(body: dict):
+        """Let Claude make its move (after an interruption)."""
+        require_idle()
+        require_chess()
+        if not ctx.chess.state()["robots_turn"]:
+            raise HTTPException(409, "It is not Claude's turn.")
+        if not ctx.backend.torque_on:
+            raise HTTPException(409, "The motors are off. Press “Motors on” first.")
+        try:
+            claude_to_move(body, None)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from None
         return {"ok": True}
 
     # ------------------------------------------------------------------ camera calibration by clicking

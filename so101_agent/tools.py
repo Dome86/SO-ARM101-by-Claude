@@ -30,8 +30,9 @@ def _num(desc: str) -> dict:
 class Toolbox:
     """Builds the tools and keeps the persistent Python namespace of one conversation."""
 
-    def __init__(self, robot: Robot, calibration: CameraCalibration, emit: Callable[[dict], None]):
+    def __init__(self, robot: Robot, calibration: CameraCalibration, emit: Callable[[dict], None], chess=None):
         self.robot = robot
+        self.chess = chess  # ChessGame or None
         self.calibration = calibration
         self.emit = emit  # sends an event to the user interface (thread-safe)
         self.api = RobotAPI(robot)
@@ -40,6 +41,10 @@ class Toolbox:
 
     def reset_namespace(self) -> None:
         self.namespace: dict[str, Any] = {"robot": self.api, "cam": self.cam, "np": np, "cv2": cv2, "math": math, "time": time}
+        if self.chess is not None:
+            from .chess_game import ChessAPI
+
+            self.namespace["game"] = ChessAPI(self.chess)
 
     # ------------------------------------------------------------------ results
     def _result(self, name: str, text: str, images: list[tuple[str, np.ndarray]] | None = None, is_error: bool = False) -> dict:
@@ -187,8 +192,9 @@ class Toolbox:
 
         @tool(
             "go_pose",
-            "Move to a named pose: 'home' folds the arm back so that the cameras see the whole table; 'rest' is the parking pose.",
-            {"type": "object", "properties": {"name": {"type": "string", "enum": ["home", "rest"]}}, "required": ["name"]},
+            "Move to a named pose: 'home' folds the arm back so that the cameras see the whole table; 'side' is like home but turned "
+            "to the robot's left, leaving the area in front of the base completely free; 'rest' is the parking pose.",
+            {"type": "object", "properties": {"name": {"type": "string", "enum": ["home", "side", "rest"]}}, "required": ["name"]},
         )
         async def go_pose(args):
             return await self._call("go_pose", lambda: r.go_pose(args["name"]))
@@ -237,6 +243,40 @@ class Toolbox:
             text, images, failed = await asyncio.to_thread(self._run_python, args.get("code", ""))
             return self._result("run_python", text, images, is_error=failed)
 
-        tools = [look, robot_state, move_to, move_joints, gripper, go_pose, pick, place, run_python]
+        def no_chess() -> str | None:
+            if self.chess is None or not self.chess.active:
+                return "No chess game is running. The operator starts one in the app (Chess panel, 'New game')."
+            return None
+
+        @tool("chess_state", "Chess: the position of the running game - board, FEN, moves so far, whose turn it is and your legal moves.", {"type": "object", "properties": {}})
+        async def chess_state(args):
+            problem = no_chess()
+            return self._result("chess_state", problem or self.chess.describe(), is_error=bool(problem))
+
+        @tool(
+            "chess_move",
+            "Chess: play your move. The move is checked against the rules, then the arm moves the pieces (a captured piece goes "
+            "into the box first; castling and en passant are handled), the game state is advanced and the board is compared with "
+            "the camera. Returns the new position. Takes 10-30 seconds.",
+            {"type": "object", "properties": {"move": {"type": "string", "description": "Your move in SAN (e.g. Nf3, exd5, O-O, e8=Q) or UCI (e.g. g1f3)."}}, "required": ["move"]},
+        )
+        async def chess_move(args):
+            from .chess_game import ChessError
+
+            problem = no_chess()
+            if problem:
+                return self._result("chess_move", problem, is_error=True)
+            try:
+                out = await asyncio.to_thread(self.chess.robot_move, str(args.get("move", "")))
+            except (ChessError, RobotError) as e:
+                return self._result("chess_move", f"{type(e).__name__}: {e}", is_error=True)
+            except Exception as e:  # noqa: BLE001
+                return self._result("chess_move", f"{type(e).__name__}: {e}", is_error=True)
+            text = f"Played {out['played']}."
+            if "camera_check" in out:
+                text += f" Camera check: {out['camera_check']}."
+            return self._result("chess_move", text + "\n" + out["position"])
+
+        tools = [look, robot_state, move_to, move_joints, gripper, go_pose, pick, place, run_python, chess_state, chess_move]
         server = create_sdk_mcp_server(SERVER_NAME, "1.0.0", tools)
         return server, [f"mcp__{SERVER_NAME}__{t.name}" for t in tools]

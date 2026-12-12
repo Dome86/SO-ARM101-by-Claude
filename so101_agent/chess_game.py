@@ -1,0 +1,799 @@
+"""Chess with the arm: board geometry, physical execution of moves, reading the position from a camera.
+
+The board lies in front of the robot with the robot's own pieces nearest to the base. The rules are
+handled by python-chess; this module turns a legal move into grasps and checks the result.
+
+What the SO-101 needs from a chess set (found in the simulation, see README):
+  * squares of about 30 mm - smaller leaves no room for the fingers, larger does not fit the reach,
+  * pieces that are slim where they are held (about 14 mm) and not taller than about 40 mm.
+
+Pieces are always grasped diagonally to the board, because next to a piece there is no room for a
+finger, but across the corner of its square there is.
+
+The camera above the board does three things: it tells which squares are occupied by which colour
+(to find the human's move and to check the board after the robot's), it finds where a piece really
+stands on its square before the arm reaches for it, and it notices when the arm has put a piece
+down badly, which is then put down once more.
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+from dataclasses import dataclass, field
+
+import chess
+import numpy as np
+
+from .kinematics import KinematicsError, width_to_percent
+from .robot import Robot, RobotError, Stopped
+
+PIECE_LETTERS = {chess.PAWN: "P", chess.KNIGHT: "N", chess.BISHOP: "B", chess.ROOK: "R", chess.QUEEN: "Q", chess.KING: "K"}
+
+
+class ChessError(Exception):
+    """A chess move could not be played. The message is meant to be read by the agent or shown to the user."""
+
+
+@dataclass
+class ChessSetup:
+    """Where the board is and what the pieces look like. Lengths in metres, robot frame."""
+
+    square: float = 0.030
+    x0: float = 0.125  # edge of the board nearest to the robot
+    y0: float = 0.0  # centre line of the board
+    surface_z: float = 0.0  # height of the playing surface above the table
+    piece_diameter: float = 0.014  # thickness of a piece where the gripper holds it
+    heights: dict = field(default_factory=lambda: {"P": 0.024, "N": 0.030, "B": 0.030, "R": 0.030, "Q": 0.034, "K": 0.038})
+    grip_depth: float = 0.008  # the TCP is this far below the top of the piece when grasping
+    clearance: float = 0.005  # gap between each jaw and the piece while descending
+    jaw_contact: float = 0.0095  # from the TCP to where the tip of the fixed jaw touches a piece held near its top
+    bin: tuple = (0.20, -0.215)  # centre of the box into which the robot drops captured pieces
+    bin_size: float = 0.10
+    camera: str = "top"
+
+    def height(self, piece_type: int) -> float:
+        return float(self.heights[PIECE_LETTERS[piece_type]])
+
+    @property
+    def tallest(self) -> float:
+        return max(self.heights.values())
+
+
+def square_xy(setup: ChessSetup, square: int, robot_color: bool) -> tuple[float, float]:
+    """Centre of a square on the table. The robot's back rank is the row nearest to the base."""
+    f, r = chess.square_file(square), chess.square_rank(square)
+    if robot_color == chess.BLACK:
+        row, col = 7 - r, f - 3.5  # black sits behind rank 8 and has the a-file on its right (-y)
+    else:
+        row, col = r, 3.5 - f
+    return setup.x0 + setup.square * (row + 0.5), setup.y0 + setup.square * col
+
+
+# --------------------------------------------------------------------------- simulated chess set
+SIM_COLORS = {"light": "0.74 0.70 0.56 1", "dark": "0.30 0.45 0.30 1", "w": "0.84 0.84 0.80 1", "b": "0.10 0.10 0.11 1"}
+SIM_HUMAN_BIN = (0.30, 0.215)
+
+
+def body_name(color: bool, piece_type: int, start_square: int) -> str:
+    return f"chess_{'w' if color else 'b'}{PIECE_LETTERS[piece_type]}_{chess.square_name(start_square)}"
+
+
+def sim_scene_objects(setup: ChessSetup, robot_color: bool = chess.BLACK) -> str:
+    """MJCF for a board (drawn on the table), 32 pieces in the starting position, spare queens and two boxes."""
+    s, out = setup.square, []
+    for sq in chess.SQUARES:
+        x, y = square_xy(setup, sq, robot_color)
+        dark = (chess.square_file(sq) + chess.square_rank(sq)) % 2 == 0
+        out.append(
+            f'<geom type="box" pos="{x:.4f} {y:.4f} 0.0003" size="{s / 2} {s / 2} 0.0003" '
+            f'rgba="{SIM_COLORS["dark" if dark else "light"]}" contype="0" conaffinity="0"/>'
+        )
+    cx = setup.x0 + 4 * s
+    out.append(f'<geom type="box" pos="{cx:.4f} {setup.y0} 0.0001" size="{4 * s + 0.006} {4 * s + 0.006} 0.0001" rgba="0.50 0.36 0.22 1" contype="0" conaffinity="0"/>')
+
+    def piece(name: str, color: bool, piece_type: int, x: float, y: float) -> str:
+        h, r = setup.height(piece_type), setup.piece_diameter / 2
+        rgba = SIM_COLORS["w" if color else "b"]
+        return f"""
+    <body name="{name}" pos="{x:.4f} {y:.4f} {h / 2}">
+      <freejoint/>
+      <geom type="cylinder" size="{r} {h / 2}" rgba="{rgba}" mass="0.006"
+            friction="1.3 0.02 0.001" condim="4" solref="0.004 1" solimp="0.95 0.99 0.001"/>
+      <geom type="cylinder" pos="0 0 {-h / 2 + 0.0015}" size="{r + 0.002} 0.0015" rgba="{rgba}" mass="0.004" friction="1.3 0.02 0.001"/>
+    </body>"""
+
+    board = chess.Board()
+    for sq, p in board.piece_map().items():
+        out.append(piece(body_name(p.color, p.piece_type, sq), p.color, p.piece_type, *square_xy(setup, sq, robot_color)))
+    for i, color in enumerate((chess.WHITE, chess.BLACK)):  # spare queens for promotions, parked off the table view
+        out.append(piece(f"chess_{'w' if color else 'b'}Q_spare", color, chess.QUEEN, -0.30, 0.40 + 0.05 * i))
+    from .model import _bin  # local import: model.py imports this module for the scene
+
+    out.append(_bin("chess_bin_robot", *setup.bin, inner=setup.bin_size))
+    out.append(_bin("chess_bin_human", *SIM_HUMAN_BIN, inner=setup.bin_size, rgba="0.80 0.78 0.70 1"))
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------- reading the board from a camera
+class BoardReader:
+    """Tells for every square whether it is empty or holds a white or a black piece.
+
+    Two cues per square: how uneven the square looks (a piece adds an outline, a side wall and a
+    shadow; an empty square is flat), and how dark its darker quarter is (the top of a black piece is
+    darker than anything else on the board and fills a good part of the square). Neither needs the piece to stand exactly in the middle. The
+    thresholds are learned from one image of the known starting position, so the reader adapts to
+    the board, the pieces and the light.
+    """
+
+    def __init__(self, setup: ChessSetup, calibration, camera: str):
+        self.setup, self.cal, self.camera = setup, calibration, camera
+        self.thresholds: dict[str, float] | None = None
+        self.colors: dict[str, np.ndarray] | None = None  # typical colours (LAB): 'w'/'b' piece tops, 'light'/'dark' squares
+        self.blob_height: dict[str, float] = {}
+
+    def _pixel(self, x: float, y: float, z: float) -> tuple[float, float]:
+        cam = self.cal.data.get(self.camera, {}).get("camera_position")
+        if cam is not None and cam[2] > z:  # a point above the table appears where its line of sight meets the table
+            k = cam[2] / (cam[2] - z)
+            x, y = cam[0] + (x - cam[0]) * k, cam[1] + (y - cam[1]) * k
+        return self.cal.table_to_pixel(self.camera, x, y)
+
+    def _features(self, image: np.ndarray, robot_color: bool) -> dict[int, tuple[float, float]]:
+        """{square: (unevenness, brightness of the darker quarter)}."""
+        import cv2
+
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
+        s, out = self.setup, {}
+        z = s.surface_z + 0.8 * min(s.heights.values())  # roughly the height of the tops of the pieces
+        half = 0.30 * s.square
+
+        def box(x: float, y: float, d: float) -> np.ndarray:
+            pts = np.array([self._pixel(x + a, y + b, z) for a in (-d, d) for b in (-d, d)])
+            u0, v0 = np.floor(pts.min(axis=0)).astype(int)
+            u1, v1 = np.ceil(pts.max(axis=0)).astype(int) + 1
+            if u0 < 0 or v0 < 0 or u1 > image.shape[1] or v1 > image.shape[0]:
+                raise ChessError(f"Camera {self.camera!r} does not see the whole board. Move the camera or the board.")
+            return lab[v0:v1, u0:u1].reshape(-1, 3)
+
+        for sq in chess.SQUARES:
+            x, y = square_xy(s, sq, robot_color)
+            pixels = box(x, y, half)
+            out[sq] = (float(pixels.std(axis=0).sum()), float(np.percentile(pixels[:, 0], 25)))
+        return out
+
+    def learn(self, image: np.ndarray, robot_color: bool) -> None:
+        """`image` must show the starting position with nothing covering the board."""
+        feats, start = self._features(image, robot_color), chess.Board()
+        empty = [feats[sq][0] for sq in chess.SQUARES if start.piece_at(sq) is None]
+        full = [feats[sq][0] for sq in chess.SQUARES if start.piece_at(sq) is not None]
+        white = [feats[sq][1] for sq in chess.SQUARES if (p := start.piece_at(sq)) and p.color]
+        black = [feats[sq][1] for sq in chess.SQUARES if (p := start.piece_at(sq)) and not p.color]
+        if min(full) <= max(empty) * 1.5 or min(white) - max(black) < 20:
+            raise ChessError(
+                "The board camera cannot read the starting position reliably (pieces not set up, something covering the board, "
+                "too little contrast, or the camera calibration is off)."
+            )
+        self.thresholds = {"occupied": float(np.sqrt(min(full) * max(max(empty), 1.0))), "white": (min(white) + max(black)) / 2}
+        self._learn_colors(image, robot_color)
+
+    def _lab(self, image: np.ndarray) -> np.ndarray:
+        import cv2
+
+        return cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    def _learn_colors(self, image: np.ndarray, robot_color: bool) -> None:
+        lab, s, start = self._lab(image), self.setup, chess.Board()
+        samples: dict[str, list] = {"w": [], "b": [], "light": [], "dark": []}
+        for sq in chess.SQUARES:
+            x, y = square_xy(s, sq, robot_color)
+            piece = start.piece_at(sq)
+            if piece is not None:  # the middle of the top of the piece
+                u, v = self._pixel(x, y, s.surface_z + s.height(piece.piece_type))
+                key, r = ("w" if piece.color else "b"), 1
+            else:
+                u, v = self._pixel(x, y, s.surface_z)
+                key, r = ("light" if (chess.square_file(sq) + chess.square_rank(sq)) % 2 else "dark"), 3
+            u, v = int(round(u)), int(round(v))
+            samples[key].append(lab[v - r : v + r + 1, u - r : u + r + 1].reshape(-1, 3))
+        # what lies around the board (its rim, the table): a dark rim must not be taken for part of a black piece
+        cx, cy, half = s.x0 + 4 * s.square, s.y0, 4 * s.square
+        for key, d in (("rim", 0.003), ("around", 0.02)):
+            samples[key] = []
+            for t in np.linspace(-half, half, 17):
+                for x, y in ((cx - half - d, cy + t), (cx + half + d, cy + t), (cx + t, cy - half - d), (cx + t, cy + half + d)):
+                    u, v = (int(round(c)) for c in self._pixel(x, y, s.surface_z))
+                    if 0 <= v < lab.shape[0] and 0 <= u < lab.shape[1]:
+                        samples[key].append(lab[v : v + 1, u : u + 1].reshape(-1, 3))
+        colors = {k: np.median(np.concatenate(v), axis=0) for k, v in samples.items() if v}
+        for key in ("rim", "around"):  # useless as a cue if it looks like one of the piece colours
+            if key in colors and min(float(np.linalg.norm(colors[key] - colors[c])) for c in ("w", "b")) < 45:
+                del colors[key]
+        self.colors = colors
+        # Seen at an angle, a piece is a blob stretching from its foot to its top. Which height the middle of
+        # that blob stands for depends on how the sides of the pieces look in this light: fit it per colour
+        # on the starting position, where every piece is known to stand on its square.
+        self.blob_height = {}
+        for key in ("w", "b"):
+            fits = []
+            for k in np.arange(0.2, 1.01, 0.05):
+                self.blob_height[key] = float(k)
+                errors = []
+                for sq, piece in start.piece_map().items():
+                    if ("w" if piece.color else "b") != key:
+                        continue
+                    x, y = square_xy(s, sq, robot_color)
+                    found = self.locate(image, x, y, s.height(piece.piece_type), key)
+                    errors.append(math.hypot(found[0] - x, found[1] - y) if found else 0.02)
+                fits.append((float(np.mean(errors)), float(k)))
+            self.blob_height[key] = min(fits)[1]
+
+    def locate(self, image: np.ndarray, x: float, y: float, height: float, color: str, reach: float | None = None) -> tuple[float, float] | None:
+        """Where a piece of the given colour ('w'/'b') and height really stands, searched around (x, y).
+
+        Returns the table position of its axis, or None if no such piece is found there. Humans rarely put
+        a piece in the middle of its square, and the arm is a few millimetres off too.
+        """
+        import cv2
+
+        if self.colors is None:
+            return None
+        s = self.setup
+        reach = reach if reach is not None else 0.62 * s.square
+        mid = s.surface_z + self.blob_height.get(color, 0.65) * height  # the blob of a piece in the image is centred on about this height
+        corners = np.array([self._pixel(x + a, y + b, mid) for a in (-reach, reach) for b in (-reach, reach)])
+        u0, v0 = np.floor(corners.min(axis=0)).astype(int)
+        u1, v1 = np.ceil(corners.max(axis=0)).astype(int) + 1
+        if u0 < 0 or v0 < 0 or u1 > image.shape[1] or v1 > image.shape[0]:
+            return None
+        lab = self._lab(image[v0:v1, u0:u1])
+        dist = {k: np.linalg.norm(lab - c, axis=2) for k, c in self.colors.items()}
+        others = np.minimum.reduce([d for k, d in dist.items() if k != color])
+        mask = ((dist[color] < others) & (dist[color] < 60)).astype(np.uint8)
+        # a piece on the board cannot show outside the outline of the board (taken at table height and at the piece's top)
+        cx, cy, half = s.x0 + 4 * s.square, s.y0, 4 * s.square
+        outline = np.array(
+            [self._pixel(cx + a * half, cy + b * half, z) for z in (s.surface_z, s.surface_z + height) for a in (-1, 1) for b in (-1, 1)], dtype=np.float32
+        )
+        inside = np.zeros_like(mask)
+        cv2.fillConvexPoly(inside, np.round(cv2.convexHull(outline).reshape(-1, 2) - (u0, v0)).astype(np.int32), 1)
+        mask &= inside
+        scale = np.linalg.norm(np.subtract(self._pixel(x + 0.01, y, mid), self._pixel(x, y, mid))) / 0.01  # pixels per metre
+        # drop everything narrower than about half a piece: thin shadows, and a rim of the board in the colour of the pieces
+        k = max(2, int(round(0.5 * s.piece_diameter * scale)))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+        count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        expect = np.subtract(self._pixel(x, y, mid), (u0, v0))
+        least = 0.35 * math.pi * (s.piece_diameter / 2 * scale) ** 2
+        best = None
+        for i in range(1, count):
+            if stats[i, cv2.CC_STAT_AREA] < least:
+                continue
+            d = float(np.linalg.norm(centroids[i] - expect))
+            if best is None or d < best[0]:
+                best = (d, centroids[i])
+        if best is None or best[0] > reach * scale:
+            return None
+        u, v = best[1] + (u0, v0)
+        tx, ty = self.cal.pixel_to_table(self.camera, float(u), float(v))
+        cam = self.cal.data.get(self.camera, {}).get("camera_position")
+        if cam is not None and cam[2] > mid:  # back from the table plane to the height of the blob's centre
+            k = (cam[2] - mid) / cam[2]
+            tx, ty = cam[0] + (tx - cam[0]) * k, cam[1] + (ty - cam[1]) * k
+        return float(tx), float(ty)
+
+
+    def read(self, image: np.ndarray, robot_color: bool) -> dict[int, str | None]:
+        """{square: 'w' | 'b' | None}."""
+        if self.thresholds is None:
+            raise ChessError("The board camera has not seen the starting position yet (start a new game first).")
+        t = self.thresholds
+        return {sq: (None if rough < t["occupied"] else ("w" if dark > t["white"] else "b")) for sq, (rough, dark) in self._features(image, robot_color).items()}
+
+
+def occupancy(board: chess.Board) -> dict[int, str | None]:
+    return {sq: (("w" if p.color else "b") if (p := board.piece_at(sq)) else None) for sq in chess.SQUARES}
+
+
+def differences(expected: dict, seen: dict) -> list[str]:
+    names = {"w": "a white piece", "b": "a black piece", None: "empty"}
+    return [f"{chess.square_name(sq)}: expected {names[expected[sq]]}, camera sees {names[seen[sq]]}" for sq in chess.SQUARES if expected[sq] != seen[sq]]
+
+
+# --------------------------------------------------------------------------- the game
+class ChessGame:
+    """One game between the human and the robot, including the pieces on the table."""
+
+    def __init__(self, robot: Robot, setup: ChessSetup | None = None, calibration=None, sim_backend=None):
+        self.robot, self.setup, self.sim = robot, setup or ChessSetup(), sim_backend
+        self.reader = BoardReader(self.setup, calibration, self.setup.camera) if calibration is not None else None
+        self.lock = threading.RLock()
+        self.board = chess.Board()
+        self.robot_color = chess.BLACK
+        self.active = False
+        self.heights: dict[int, float] = {}
+        self.bodies: dict[int, str] = {}  # simulation only: which body stands on which square
+        self.last_yaw: dict[int, float] = {}  # per piece (by square): jaw direction of its last grasp
+        self._image: np.ndarray | None = None  # picture of the board taken before the current move
+        self.dropped = 0  # pieces in the robot's box
+        self.human_taken = 0
+        self.note = ""  # last thing worth telling the user (e.g. "please put a queen on e1")
+        self.vision_ok: bool | None = None
+
+    # ------------------------------------------------------------ setup
+    @property
+    def human_color(self) -> bool:
+        return not self.robot_color
+
+    def xy(self, square: int) -> tuple[float, float]:
+        return square_xy(self.setup, square, self.robot_color)
+
+    def new_game(self, human_plays: str = "white") -> dict:
+        """Start from the initial position. In the simulation the pieces are set up; on the real table the human does that."""
+        if human_plays not in ("white", "black"):
+            raise ChessError("human_plays must be 'white' or 'black'")
+        if not self.robot.backend.torque_on:
+            raise ChessError("Switch the motors on first: the arm has to move out of the way of the board.")
+        with self.lock:
+            self.robot_color = chess.BLACK if human_plays == "white" else chess.WHITE
+            self.board = chess.Board()
+            self.heights = {sq: self.setup.height(p.piece_type) for sq, p in self.board.piece_map().items()}
+            self.last_yaw = {}
+            self.dropped = self.human_taken = 0
+            self.note = ""
+            if self.sim is not None:
+                self._sim_setup()
+            self.active = True
+            self._park()
+            self.vision_ok = None
+            if self.reader is not None and self.reader.cal.has(self.setup.camera):
+                import time
+
+                time.sleep(0.4)
+                self.reader.learn(self.robot.backend.capture(self.setup.camera), self.robot_color)
+                self.vision_ok = True
+            return self.state()
+
+    def _sim_setup(self) -> None:
+        self.bodies, poses = {}, {}
+        for sq, p in self.board.piece_map().items():
+            name = body_name(p.color, p.piece_type, sq)
+            x, y = self.xy(sq)
+            poses[name] = (x, y, self.setup.surface_z + self.heights[sq] / 2)
+            self.bodies[sq] = name
+        for i, c in enumerate("wb"):
+            poses[f"chess_{c}Q_spare"] = (-0.30, 0.40 + 0.05 * i, self.setup.height(chess.QUEEN) / 2)
+        self.sim.set_object_poses(poses)
+
+    # ------------------------------------------------------------ state
+    def state(self) -> dict:
+        with self.lock:
+            b = self.board
+            outcome = b.outcome(claim_draw=True)
+            result = None
+            if outcome is not None:
+                who = {True: "White wins", False: "Black wins", None: "Draw"}[outcome.winner]
+                result = f"{who} ({outcome.termination.name.lower().replace('_', ' ')})"
+            return {
+                "active": self.active,
+                "fen": b.fen(),
+                "turn": "white" if b.turn else "black",
+                "robot_plays": "white" if self.robot_color else "black",
+                "robots_turn": self.active and outcome is None and b.turn == self.robot_color,
+                "humans_turn": self.active and outcome is None and b.turn != self.robot_color,
+                "move_number": b.fullmove_number,
+                "in_check": b.is_check(),
+                "result": result,
+                "last_move": b.peek().uci() if b.move_stack else None,
+                "moves_san": chess.Board().variation_san(b.move_stack) if b.move_stack else "",
+                "legal_moves": sorted(m.uci() for m in b.legal_moves),
+                "pieces": {chess.square_name(sq): p.symbol() for sq, p in b.piece_map().items()},
+                "note": self.note,
+                "vision": self.vision_ok,
+            }
+
+    def describe(self) -> str:
+        """Text for the agent: position, whose turn, legal moves."""
+        s = self.state()
+        b = self.board
+        lines = [
+            f"You play {s['robot_plays']}. Move {s['move_number']}, {s['turn']} to move."
+            + (" The side to move is in check." if s["in_check"] else ""),
+            f"FEN: {s['fen']}",
+            str(b),
+            f"Game so far: {s['moves_san'] or '(no moves yet)'}",
+        ]
+        if s["result"]:
+            lines.append(f"The game is over: {s['result']}.")
+        elif s["robots_turn"]:
+            lines.append("Your legal moves: " + " ".join(b.san(m) for m in b.legal_moves))
+        else:
+            lines.append("It is the human's turn.")
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------ the robot's move
+    def robot_move(self, text: str) -> dict:
+        """Play a move for the robot: checks it, moves the pieces, updates the game, compares with the camera."""
+        with self.lock:
+            if not self.active:
+                raise ChessError("No game is running. The operator starts one in the app.")
+            b = self.board
+            if b.is_game_over(claim_draw=True):
+                raise ChessError("The game is over.")
+            if b.turn != self.robot_color:
+                raise ChessError("It is the human's turn, not yours.")
+            move = self._parse(text)
+            san = b.san(move)
+            self._play_physically(move)
+            b.push(move)
+            self.note = ""
+            if move.promotion:
+                self._after_promotion(move)
+            out = {"played": san, "uci": move.uci()}
+            self._park()
+            self._straighten(move.to_square)
+            problems = self.compare_with_camera()
+            if problems:
+                out["camera_check"] = "MISMATCH after your move - " + "; ".join(problems[:8])
+            elif problems is not None:
+                out["camera_check"] = "the camera sees the expected position"
+            out["position"] = self.describe()
+            return out
+
+    def _parse(self, text: str) -> chess.Move:
+        text = text.strip()
+        try:
+            move = chess.Move.from_uci(text.lower())
+            if move in self.board.legal_moves:
+                return move
+            if not move.promotion and chess.Move(move.from_square, move.to_square, chess.QUEEN) in self.board.legal_moves:
+                return chess.Move(move.from_square, move.to_square, chess.QUEEN)
+        except ValueError:
+            pass
+        try:
+            return self.board.parse_san(text)
+        except ValueError:
+            legal = " ".join(self.board.san(m) for m in self.board.legal_moves)
+            raise ChessError(f"{text!r} is not a legal move in this position. Legal moves: {legal}") from None
+
+    def _play_physically(self, move: chess.Move) -> None:
+        b = self.board
+        if not self.robot.backend.torque_on:
+            raise ChessError("The motors are off. The operator has to switch them on in the app first.")
+        try:
+            self._look()
+            if b.is_capture(move):
+                victim = move.to_square
+                if b.is_en_passant(move):
+                    victim = chess.square(chess.square_file(move.to_square), chess.square_rank(move.from_square))
+                self._to_bin(victim)
+            self._transfer(move.from_square, move.to_square)
+            if b.is_castling(move):
+                rank = chess.square_rank(move.from_square)
+                kingside = chess.square_file(move.to_square) > chess.square_file(move.from_square)
+                self._transfer(chess.square(7 if kingside else 0, rank), chess.square(5 if kingside else 3, rank))
+        except RobotError as e:
+            raise ChessError(
+                f"The move could not be completed physically: {e} The game state was NOT advanced. Look at the board with the "
+                "camera, put the pieces right with the normal tools if needed, then try again."
+            ) from None
+
+    # ------------------------------------------------------------ where the pieces really stand
+    TRUST = 0.0025  # the camera is good to about 2 mm: smaller deviations from the middle of a square are ignored
+    TIDY = 0.005  # a piece that the arm left further than this from the middle of its square is put down again
+
+    def _look(self) -> None:
+        """Take a picture of the board (arm folded away) for locating the pieces of the coming move."""
+        self._image = None
+        if self.reader is None or self.reader.colors is None or not self.reader.cal.has(self.setup.camera):
+            return
+        self._park()
+        import time
+
+        time.sleep(0.25)
+        self._image = self.robot.backend.capture(self.setup.camera)
+
+    def _where(self, square: int) -> tuple[float, float]:
+        """Position of the piece on a square: seen by the camera if possible, else the middle of the square."""
+        x, y = self.xy(square)
+        piece = self.board.piece_at(square)
+        if self._image is None or piece is None or square not in self.heights:
+            return x, y
+        found = self.reader.locate(self._image, x, y, self.heights[square], "w" if piece.color else "b")
+        if found is None or math.hypot(found[0] - x, found[1] - y) < self.TRUST:
+            return x, y
+        return found
+
+    def _straighten(self, square: int) -> None:
+        """After a move: if the piece ended up well off the middle of its square, put it down once more."""
+        if square not in self.heights or self.robot.stop_event.is_set():
+            return
+        self._look()
+        x, y = self.xy(square)
+        fx, fy = self._where(square)
+        if math.hypot(fx - x, fy - y) < self.TIDY:
+            return
+        try:
+            self._transfer(square, square)
+            self._park()
+        except RobotError:
+            self._park()  # the comparison with the camera that follows tells what the board looks like now
+
+    # ------------------------------------------------------------ grasping
+    def _occupied(self) -> set[int]:
+        return set(self.heights)
+
+    def _grasp(self, x: float, y: float, z: float, blocked: set[tuple[int, int]] | None = None, pitch: float = 90.0, avoid: float | None = None) -> tuple[float, float]:
+        """Jaw direction (yaw, deg) and gripper pitch for a grasp at (x, y, z): the diagonal with more room.
+
+        A grasp centres the piece along the jaws only. `avoid` is the direction of the piece's previous grasp:
+        taking the other diagonal this time stops small sideways errors from adding up over several moves.
+        """
+        best = None
+        for yaw, steps in ((45.0, ((1, 1), (-1, -1))), (135.0, ((-1, 1), (1, -1)))):
+            try:
+                roll = self.robot.roll_for_yaw(x, y, z, yaw, pitch)
+                kin = self.robot.kin
+                q, p = kin.ik_auto(x, y, z, roll, prefer=pitch)
+                axis, reach = kin.jaw_axis(q), self.setup.clearance + 0.003  # the hand is shifted a little along the jaws
+                for sign in (-1, 1):
+                    kin.ik_auto(x + sign * reach * axis[0], y + sign * reach * axis[1], z, roll, prefer=p)
+            except (RobotError, KinematicsError):
+                continue
+            crowd = sum(1 for st in steps if blocked and st in blocked)
+            # a tilted gripper sets a piece down tilted, so an upright grasp comes first; then the emptier diagonal
+            score = (abs(p - pitch) > 2.0, crowd, yaw == avoid, abs(p - pitch), abs(roll))
+            if best is None or score < best[0]:
+                best = (score, yaw, p)
+        if best is None:
+            raise RobotError(f"The gripper cannot reach x={x:.3f} y={y:.3f} z={z:.3f} for a diagonal grasp.")
+        return best[1], best[2]
+
+    def _neighbours(self, square: int, ignore: set[int] = frozenset()) -> set[tuple[int, int]]:
+        """Occupied neighbour squares as steps (dx, dy) in the robot frame (units of one square)."""
+        x, y = self.xy(square)
+        out = set()
+        for sq in self._occupied() - {square} - set(ignore):
+            ox, oy = self.xy(sq)
+            dx, dy = round((ox - x) / self.setup.square), round((oy - y) / self.setup.square)
+            if max(abs(dx), abs(dy)) == 1:
+                out.add((dx, dy))
+        return out
+
+    def _carry_height(self, h: float) -> float:
+        """TCP height at which a held piece of height h clears everything on the board."""
+        tallest = max(self.heights.values(), default=self.setup.tallest)
+        return self.setup.surface_z + tallest + 0.012 + (h - self.setup.grip_depth)
+
+    def _pick(self, square: int, pitch: float = 90.0) -> tuple[float, float]:
+        s, h = self.setup, self.heights[square]
+        x, y = self._where(square)
+        zg = s.surface_z + h - s.grip_depth
+        yaw, p = self._grasp(x, y, zg, self._neighbours(square), pitch, self.last_yaw.get(square))
+        self.last_yaw[square] = yaw
+        self._go_above(x, y, self._carry_height(h))
+        got = self.robot.pick(x, y, zg, width=s.piece_diameter, yaw=yaw, lift=self._carry_height(h) - zg, clearance=s.clearance, pitch=p, jaw_offset=s.jaw_contact)
+        if not got["holding_object"]:
+            raise RobotError(f"The gripper closed on nothing at {chess.square_name(square)} (the piece is not where it should be, or it slipped).")
+        return h, p
+
+    def _go_above(self, x: float, y: float, z: float) -> None:
+        """Travel at a safe height: straight up first if the gripper is low, then across."""
+        tcp = self.robot.state()["tcp"]
+        if tcp["z"] < z - 0.005:
+            try:
+                self.robot.move_rel(dz=z - tcp["z"])
+            except RobotError:
+                pass
+        last: RobotError | None = None
+        # close to the base some wrist angles are impossible up here (the wrist camera would touch the arm): try others
+        for roll in (None, 0.0, 45.0, -45.0, 90.0, -90.0):
+            for linear in (True, False):
+                try:
+                    self.robot.move_to(x, y, z, roll=roll, linear=linear)
+                    return
+                except Stopped:
+                    raise
+                except RobotError as e:
+                    last = e
+        raise last
+
+    def _transfer(self, src: int, dst: int) -> None:
+        s = self.setup
+        dx, dy = self.xy(dst)
+        h = self.heights[src]
+        zg = s.surface_z + h - s.grip_depth
+        # a piece stands upright only if it is put down at the pitch at which it was taken: agree on one pitch
+        sx, sy = self.xy(src)
+        p_src = self._grasp(sx, sy, zg, self._neighbours(src))[1]
+        p_dst = self._grasp(dx, dy, zg, self._neighbours(dst, {src}))[1]
+        h, p = self._pick(src, min(p_src, p_dst))
+        del self.heights[src]
+        yaw, p_place = self._grasp(dx, dy, zg, self._neighbours(dst), p)
+        carry = self._carry_height(h)
+        self._go_above(dx, dy, carry)
+        self.robot.place(dx, dy, zg + 0.001, lift=carry - zg, release=width_to_percent(s.piece_diameter + 2 * s.clearance), yaw=yaw, pitch=p_place)
+        self.heights[dst] = h
+        self.last_yaw[dst] = self.last_yaw.pop(src)
+        if self.sim is not None and src != dst:
+            self.bodies[dst] = self.bodies.pop(src)
+
+    def _to_bin(self, square: int) -> None:
+        s = self.setup
+        h, _ = self._pick(square)
+        del self.heights[square]
+        self.last_yaw.pop(square, None)
+        i = self.dropped % 16
+        step = s.bin_size / 4.6
+        bx, by = s.bin[0] + (i % 4 - 1.5) * step, s.bin[1] + (i // 4 - 1.5) * step
+        z = 0.045 + (h - s.grip_depth)  # above the rim of the box
+        self._go_above(bx, by, max(z, self._carry_height(h)))
+        self.robot.place(bx, by, 0.012 + (h - s.grip_depth), lift=0.045, release=width_to_percent(s.piece_diameter + 0.02))
+        self.dropped += 1
+        if self.sim is not None:
+            self.bodies.pop(square, None)
+
+    def _park(self) -> None:
+        """Fold the arm away to the side so that the human and the camera see the whole board."""
+        if not self.robot.backend.torque_on or self.robot.stop_event.is_set():
+            return
+        try:
+            tcp = self.robot.state()["tcp"]
+            safe = self.setup.surface_z + self.setup.tallest + 0.045
+            if tcp["z"] < safe and tcp["x"] > 0.10:
+                self.robot.move_rel(dz=safe - tcp["z"])
+            self.robot.go_pose("side")  # (with a chess board, 'home' is the same pose)
+        except RobotError:
+            pass
+
+    def _after_promotion(self, move: chess.Move) -> None:
+        sq, name = move.to_square, chess.square_name(move.to_square)
+        piece = chess.piece_name(move.promotion)
+        if self.sim is not None:  # the simulated hand swaps the pawn for a queen
+            x, y = self.xy(sq)
+            color = "w" if self.board.piece_at(sq).color else "b"
+            if move.promotion == chess.QUEEN and f"chess_{color}Q_spare" not in self.bodies.values():
+                self.sim.set_object_pose(self.bodies[sq], -0.35, 0.40 + 0.03 * len(self.bodies), 0.02)
+                self.bodies[sq] = f"chess_{color}Q_spare"
+                self.heights[sq] = self.setup.height(chess.QUEEN)
+                self.sim.set_object_pose(self.bodies[sq], x, y, self.setup.surface_z + self.heights[sq] / 2)
+        else:
+            self.heights[sq] = self.setup.height(move.promotion)
+            self.note = f"Promotion: please replace the pawn on {name} with a {piece}."
+
+    # ------------------------------------------------------------ the human's move
+    def human_move(self, text: str | None = None) -> dict:
+        """Register the human's move.
+
+        With `text` (e.g. "e2e4") the move is given; in the simulation the pieces are then moved by a
+        simulated hand. Without it, the move is read from the board camera.
+        """
+        with self.lock:
+            if not self.active:
+                raise ChessError("No game is running.")
+            b = self.board
+            if b.is_game_over(claim_draw=True):
+                raise ChessError("The game is over.")
+            if b.turn == self.robot_color:
+                raise ChessError("It is the robot's turn.")
+            if text:
+                move = self._parse(text)
+            else:
+                move = self._detect_move()
+            san = b.san(move)
+            self._apply_human_move(move)
+            self.note = ""
+            out = {"played": san, "uci": move.uci()}
+            if text and self.sim is not None:
+                import time
+
+                time.sleep(0.4)
+                problems = self.compare_with_camera()
+                if problems:
+                    out["camera_check"] = "; ".join(problems[:8])
+            return out
+
+    def _detect_move(self) -> chess.Move:
+        seen = self.read_camera()
+        b = self.board
+        matches = []
+        for m in b.legal_moves:
+            b.push(m)
+            same = occupancy(b) == seen
+            b.pop()
+            if same:
+                matches.append(m)
+        if not matches:
+            diff = differences(occupancy(b), seen)
+            if not diff:
+                raise ChessError("The camera sees no change on the board. Make your move first.")
+            raise ChessError("The camera cannot match the board to a legal move. What it sees differs from the position before your move at: " + "; ".join(diff[:8]))
+        queen = [m for m in matches if m.promotion in (None, chess.QUEEN)]
+        return (queen or matches)[0]  # promotions look alike from above: assume a queen
+
+    def _apply_human_move(self, move: chess.Move) -> None:
+        b = self.board
+        victim = None
+        if b.is_capture(move):
+            victim = move.to_square
+            if b.is_en_passant(move):
+                victim = chess.square(chess.square_file(move.to_square), chess.square_rank(move.from_square))
+        rook = None
+        if b.is_castling(move):
+            rank = chess.square_rank(move.from_square)
+            kingside = chess.square_file(move.to_square) > chess.square_file(move.from_square)
+            rook = (chess.square(7 if kingside else 0, rank), chess.square(5 if kingside else 3, rank))
+        if victim is not None:
+            self.heights.pop(victim, None)
+            self.last_yaw.pop(victim, None)
+            if self.sim is not None:
+                i = self.human_taken % 16
+                step = self.setup.bin_size / 4.6
+                self.sim.set_object_pose(self.bodies.pop(victim), SIM_HUMAN_BIN[0] + (i % 4 - 1.5) * step, SIM_HUMAN_BIN[1] + (i // 4 - 1.5) * step, 0.025 + 0.05 * (self.human_taken // 16))
+            self.human_taken += 1
+        for src, dst in [(move.from_square, move.to_square)] + ([rook] if rook else []):
+            self.heights[dst] = self.heights.pop(src)
+            self.last_yaw.pop(src, None)  # the hand puts the piece down afresh
+            if self.sim is not None:
+                self.bodies[dst] = self.bodies.pop(src)
+                x, y = self.xy(dst)
+                self.sim.set_object_pose(self.bodies[dst], x, y, self.setup.surface_z + self.heights[dst] / 2)
+        b.push(move)
+        if move.promotion:
+            self.heights[move.to_square] = self.setup.height(move.promotion)
+            if self.sim is not None:
+                self.heights[move.to_square] = self.setup.height(chess.PAWN)  # the simulated pawn body stays
+                color = "w" if b.piece_at(move.to_square).color else "b"
+                if move.promotion == chess.QUEEN and f"chess_{color}Q_spare" not in self.bodies.values():
+                    x, y = self.xy(move.to_square)
+                    self.sim.set_object_pose(self.bodies[move.to_square], -0.35, 0.40 + 0.03 * len(self.bodies), 0.02)
+                    self.bodies[move.to_square] = f"chess_{color}Q_spare"
+                    self.heights[move.to_square] = self.setup.height(chess.QUEEN)
+                    self.sim.set_object_pose(self.bodies[move.to_square], x, y, self.setup.surface_z + self.heights[move.to_square] / 2)
+
+    # ------------------------------------------------------------ camera
+    def read_camera(self) -> dict[int, str | None]:
+        if self.reader is None or not self.reader.cal.has(self.setup.camera):
+            raise ChessError(f"Camera {self.setup.camera!r} is not calibrated, so the board cannot be read. Enter the move by hand instead.")
+        return self.reader.read(self.robot.backend.capture(self.setup.camera), self.robot_color)
+
+    def compare_with_camera(self) -> list[str] | None:
+        """Differences between the game state and what the camera sees; None if the camera cannot be used."""
+        try:
+            diff = differences(occupancy(self.board), self.read_camera())
+        except ChessError:
+            return None
+        self.vision_ok = not diff
+        return diff
+
+    def stop(self) -> None:
+        with self.lock:
+            self.active = False
+
+
+class ChessAPI:
+    """What Claude's Python code may use of the chess game (the object `game`)."""
+
+    def __init__(self, game: ChessGame):
+        self._g = game
+
+    def state(self) -> dict:
+        """Position, whose turn it is, legal moves, result."""
+        return self._g.state()
+
+    def square_xy(self, square: str) -> tuple[float, float]:
+        """Table position (x, y) of the centre of a square, e.g. 'e4'."""
+        x, y = self._g.xy(chess.parse_square(square.lower()))
+        return round(x, 4), round(y, 4)
+
+    def piece_height(self, square: str) -> float | None:
+        """Height (m) of the piece standing on a square, None if the square is empty."""
+        return self._g.heights.get(chess.parse_square(square.lower()))
+
+    def read_camera(self) -> dict[str, str | None]:
+        """What the board camera sees on each square: 'w', 'b' or None (the arm must be out of the way)."""
+        return {chess.square_name(sq): v for sq, v in self._g.read_camera().items()}
+
+    def differences(self) -> list[str]:
+        """Squares where the camera disagrees with the game state."""
+        return self._g.compare_with_camera() or []
