@@ -207,8 +207,10 @@ class Kinematics:
                 return f"joint {name} = {math.degrees(v):.1f} deg is outside its limits [{math.degrees(lo):.1f}, {math.degrees(hi):.1f}]"
         with self._lock:
             self.data.qpos[self._qadr] = q
-            self.model.geom_pos[self._table_geom][2] = self.table_z + floor_margin
             mujoco.mj_kinematics(self.model, self.data)
+            # The table is a fixed geom, and MuJoCo does not recompute the pose of fixed geoms here: set it directly.
+            # (Changing model.geom_pos alone left the table at z = 0, whatever table_z was.)
+            self.data.geom_xpos[self._table_geom][2] = self.table_z + floor_margin
             mujoco.mj_collision(self.model, self.data)
             for c in self.data.contact[: self.data.ncon]:
                 if c.dist > 0:

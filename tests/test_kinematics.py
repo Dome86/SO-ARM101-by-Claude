@@ -50,3 +50,13 @@ def test_gripper_conversions():
     assert gripper_to_percent(gripper_to_rad(37.0)) == pytest.approx(37.0)
     assert width_to_percent(0.0) == 0.0
     assert 25 < width_to_percent(0.05) < 40
+
+
+def test_table_height_is_respected_when_the_base_stands_higher():
+    """With the base on a 10 cm pedestal the table is at z = -0.10: the arm may reach below its own base, but not into the table."""
+    raised = Kinematics(table_z=-0.10)
+    q = raised.ik(0.24, 0.0, -0.05, 90.0, 0.0)
+    assert raised.check(np.r_[q, 0.0]) is None  # 5 cm above the lowered table
+    assert Kinematics().check(np.r_[q, 0.0]) is not None  # the same pose is inside a table at z = 0
+    low = raised.ik(0.24, 0.0, -0.095, 90.0, 0.0)  # the jaw tips reach about 1 cm below the grasp point
+    assert "table" in (raised.check(np.r_[low, 0.0]) or "")
