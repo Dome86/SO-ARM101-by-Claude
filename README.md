@@ -19,7 +19,7 @@ Vorbild ist das Video [„Can Agent Control a Real Robot Arm?“](https://www.yo
 Voraussetzungen: Python ≥ 3.11 und eine Claude-Anmeldung (siehe [Claude-Zugang](#claude-zugang)).
 
 ```bash
-git clone <dieses-repository> so101-claude-agent
+git clone https://github.com/Dome86/so101-claude-agent.git
 cd so101-claude-agent
 
 # am einfachsten in der vorhandenen LeRobot-Umgebung:
