@@ -34,8 +34,8 @@ MAX_GRIP_FORCE = Limits.max_grip_force
 # ---------------------------------------------------------------------- reading
 def _raw(path: Path) -> dict:
     try:
-        return tomllib.loads(path.read_text()) if path.is_file() else {}
-    except tomllib.TOMLDecodeError as e:
+        return tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise ConfigError(f"{path.name} cannot be read: {e}") from None
 
 
@@ -110,11 +110,13 @@ def check(values: dict) -> dict:
         port, robot_id = str(real["port"]).strip(), str(real["robot_id"]).strip()
         if any(c.isspace() or ord(c) < 32 for c in port) or len(port) > 200:
             raise ConfigError("Serial port: must be a device name without spaces, such as /dev/tty.usbmodem1234 or COM3")
-        if not ROBOT_ID.match(robot_id):
+        if out["mode"] == "real" and not port:
+            raise ConfigError("Start mode: to start on the real arm, the serial port has to be chosen first")
+        if not ROBOT_ID.fullmatch(robot_id):
             raise ConfigError("Calibration name: letters, digits, '-', '_' and '.' only")
         cameras, seen = {}, {}
         for name, cam in real["cameras"].items():
-            if not CAMERA_NAME.match(str(name)) or name in RESERVED_CAMERAS:
+            if not CAMERA_NAME.fullmatch(str(name)) or name in RESERVED_CAMERAS:
                 raise ConfigError(f"Camera name {name!r}: lower-case letters, digits and '_' (starting with a letter), and not 'twin'")
             index = _integer(cam["index"], f"Camera {name}: index", 0, 15)
             if index in seen:
@@ -172,7 +174,7 @@ def check(values: dict) -> dict:
             "bin": _pair(chess["bin"], "Chess: box for captured pieces", -0.5, 0.5),
             "camera": str(chess["camera"]).strip(),
         }
-        if not CAMERA_NAME.match(out["chess"]["camera"]):
+        if not CAMERA_NAME.fullmatch(out["chess"]["camera"]):
             raise ConfigError("Chess: camera must be the name of a camera")
         return out
     except (KeyError, TypeError, AttributeError) as e:
@@ -243,15 +245,16 @@ def _set(doc, section: tuple, key: str, new, old) -> None:
 
 
 def _sync(doc, section: tuple, new: dict) -> None:
-    """Make a table whose keys come and go (cameras, joints) match `new`, touching only what differs."""
-    parent, name = section[:-1], section[-1]
+    """Make a table whose keys come and go (cameras, joints) match `new`, touching only what differs.
+
+    A table that ends up empty stays in the file: the comments at its end introduce the next section.
+    """
     if not new:
         node = doc
-        for part in parent:
-            node = node.get(part, {})
-        if name in node:
-            del node[name]
-        return
+        for part in section:
+            node = node.get(part) if isinstance(node, dict) else None
+            if node is None:
+                return  # not in the file, and nothing to put there
     table = _table(doc, *section)
     for key in [k for k in table if k not in new]:
         del table[key]
@@ -271,21 +274,38 @@ def _sync(doc, section: tuple, new: dict) -> None:
 
 def render(text: str, values: dict) -> str:
     """The text of config.toml with `values` (already checked) written into it."""
-    doc = tomlkit.parse(text)
-    before = values_of(tomllib.loads(text))
     new = values
+    newline = "\r\n" if "\r\n" in text else "\n"
+    text = _edit_camera_headers(text, list(new["real"]["cameras"]))
+    doc = tomlkit.parse(text)
+    raw = tomllib.loads(text)
+    before = values_of(raw)
     _set(doc, (), "mode", new["mode"], before["mode"])
     for key in ("model", "effort"):
         _set(doc, ("agent",), key, new["agent"][key], before["agent"][key])
     _set(doc, ("sim",), "scene", new["sim"]["scene"], before["sim"]["scene"])
     for key in ("port", "robot_id", "auto_park_s"):
         _set(doc, ("real",), key, new["real"][key], before["real"][key])
-    cameras = {name: {k: v for k, v in cam.items() if k != "rotate" or v} for name, cam in new["real"]["cameras"].items()}
+    in_file = raw.get("real", {})
+    # entries that say "nothing" (rotate = 0, a correction of 0) are not written - but they stay where the file has them
+    cameras = {
+        name: {k: v for k, v in cam.items() if k != "rotate" or v or "rotate" in in_file.get("cameras", {}).get(name, {})}
+        for name, cam in new["real"]["cameras"].items()
+    }
     if not _same_tables(new["real"]["cameras"], before["real"]["cameras"]):
         _sync(doc, ("real", "cameras"), cameras)
-    for key in ("offsets_deg", "limits_deg"):
-        if new["real"][key] != before["real"][key]:
-            _sync(doc, ("real", key), new["real"][key])
+        table = doc["real"]["cameras"] if cameras else {}
+        if list(table) != list(cameras):  # the first camera is the large view: the order is part of what was entered
+            items = [(name, table[name]) for name in cameras]
+            for name in list(table):
+                del table[name]
+            for name, item in items:
+                table[name] = item
+    offsets = {**{j: 0.0 for j in in_file.get("offsets_deg", {})}, **new["real"]["offsets_deg"]}
+    if not _same_tables(offsets, before["real"]["offsets_deg"]):
+        _sync(doc, ("real", "offsets_deg"), offsets)
+    if not _same_tables(new["real"]["limits_deg"], before["real"]["limits_deg"]):
+        _sync(doc, ("real", "limits_deg"), new["real"]["limits_deg"])
     for key in LIMIT_KEYS:
         _set(doc, ("limits",), key, new["limits"][key], before["limits"][key])
     if not _same_tables(new["limits"]["box"], before["limits"]["box"]):
@@ -294,17 +314,66 @@ def render(text: str, values: dict) -> str:
         _put(_table(doc, "limits"), "box", box)
     for key in ("enabled", *CHESS_KEYS, "bin", "camera"):
         _set(doc, ("chess",), key, new["chess"][key], before["chess"][key])
-    return _tidy(tomlkit.dumps(doc))
+    return _tidy(tomlkit.dumps(doc), newline)
 
 
-def _tidy(text: str) -> str:
-    """A blank line before every section heading that follows an entry, and exactly one newline at the end."""
+HEADING = re.compile(r"^\[{1,2}[^\[\]=]+\]{1,2}\s*(#.*)?$")
+CAMERA_HEADING = re.compile(r"^(\[\s*real\s*\.\s*cameras\s*\.\s*)([A-Za-z0-9_-]+)(\s*\]\s*(?:#.*)?)$")
+
+
+def _edit_camera_headers(text: str, wanted: list[str]) -> str:
+    """Rename and remove cameras in the text itself, where they are written as [real.cameras.<name>] sections.
+
+    This way a renamed camera keeps its place (the first camera is the large view) and its comments, and a
+    removed one takes only its own lines with it, not the comments below it that introduce the next section.
+    Whatever is written differently is left to the general code.
+    """
+    if '"""' in text or "'''" in text:
+        return text  # lines of a multi-line text could look like headings
+    lines = text.splitlines(keepends=True)
+    found = [(i, m) for i, line in enumerate(lines) if (m := CAMERA_HEADING.match(line.strip()))]
+    try:
+        present = list(tomllib.loads(text).get("real", {}).get("cameras", {}))
+    except tomllib.TOMLDecodeError:
+        return text
+    if [m.group(2) for _, m in found] != present:
+        return text  # not (all) written as sections of their own
+    renames = {}
+    if len(present) == len(wanted):
+        renames = {old: new for old, new in zip(present, wanted) if old != new and old not in wanted and new not in present}
+    removed = [name for name in present if name not in wanted and name not in renames]
+    drop: set[int] = set()
+    for i, m in found:
+        name = m.group(2)
+        if name in renames:
+            end = lines[i][len(lines[i].rstrip("\r\n")):]
+            indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
+            lines[i] = f"{indent}{m.group(1)}{renames[name]}{m.group(3)}{end}"
+        elif name in removed:
+            stop = next((j for j in range(i + 1, len(lines)) if HEADING.match(lines[j].strip())), len(lines))
+            last = max((j for j in range(i, stop) if lines[j].strip() and not lines[j].lstrip().startswith("#")), default=i)
+            drop.update(range(i, last + 1))
+            if last + 1 < len(lines) and not lines[last + 1].strip() and (i == 0 or not lines[i - 1].strip()):
+                drop.add(last + 1)  # the blank line that separated it from what follows
+    return "".join(line for i, line in enumerate(lines) if i not in drop)
+
+
+def _tidy(text: str, newline: str = "\n") -> str:
+    """A blank line before every section heading that follows an entry, exactly one newline at the end, the file's line ends."""
+    if '"""' in text or "'''" in text:  # a multi-line text: its lines are not ours to touch
+        return text
     out: list[str] = []
     for line in text.splitlines():
-        if line.startswith("[") and out and out[-1].strip() and not out[-1].lstrip().startswith("#"):
+        if HEADING.match(line) and out and out[-1].strip() and not out[-1].lstrip().startswith("#"):
             out.append("")
         out.append(line)
-    return "\n".join(out).rstrip("\n") + "\n"
+    return newline.join(out).rstrip("\r\n") + newline
+
+
+def _asked(values: dict) -> dict:
+    """`values` as they read back from a file: corrections of 0 say the same as none."""
+    real = {**values["real"], "offsets_deg": {j: v for j, v in values["real"]["offsets_deg"].items() if v}}
+    return {**values, "real": real}
 
 
 def _same_tables(a: dict, b: dict) -> bool:
@@ -314,28 +383,40 @@ def _same_tables(a: dict, b: dict) -> bool:
 def save(path: Path, values: dict) -> dict:
     """Check `values` and write them to config.toml. Returns the values as they now read from the file."""
     new = check(values)
-    if path.is_file():
-        text = path.read_text()
-    else:  # first save: start from the commented example if it is there
-        example = path.with_name("config.example.toml")
-        text = example.read_text() if example.is_file() else ""
+    try:
+        if path.is_file():
+            with path.open(encoding="utf-8", newline="") as f:  # as it is, line ends included
+                text = f.read()
+        else:  # first save: start from the commented example if it is there
+            example = path.with_name("config.example.toml")
+            text = example.read_text(encoding="utf-8") if example.is_file() else ""
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"{path.name} cannot be read: {e}. Correct the file in a text editor first.") from None
     try:
         out = render(text, new)
-    except (tomllib.TOMLDecodeError, tomlkit.exceptions.TOMLKitError) as e:
+    except (tomllib.TOMLDecodeError, ConfigError) as e:
         raise ConfigError(f"{path.name} cannot be read: {e}. Correct the file in a text editor first.") from None
+    except (tomlkit.exceptions.TOMLKitError, ValueError, TypeError, AttributeError, KeyError) as e:
+        # e.g. a section written on one line ({ ... }) that would now need entries of its own
+        raise ConfigError(f"{path.name} is written in a way the app cannot change ({e}). Make this change in a text editor. Nothing was changed.") from None
     # the file as it would be written must load, and must say what was asked for
     try:
         raw = tomllib.loads(out)
         cfg = parse_config(raw)
         ChessSetup(**{k: (tuple(v) if k == "bin" else v) for k, v in cfg.chess.items() if k != "enabled"})
         known = {f.name for f in fields(Limits)}
-        assert set(raw.get("limits", {})) <= known
+        assert set(raw.get("limits", {})) <= known, "unknown entries in [limits]"
+        written = _asked(values_of(raw))
+        differ = [k for k in new if not (_same_tables(written[k], _asked(new)[k]) if isinstance(new[k], dict) else _same(written[k], new[k]))]
+        assert not differ, f"it would not say what was entered for: {', '.join(differ)}"
+        assert list(written["real"]["cameras"]) == list(new["real"]["cameras"]), "the cameras would not be in the order entered"
     except (tomllib.TOMLDecodeError, ConfigError, TypeError, AssertionError) as e:
         raise ConfigError(f"The configuration could not be written in a form the app can read back ({e}). Nothing was changed.") from None
     if path.is_file():
-        path.with_name(path.name + ".bak").write_text(path.read_text())
+        path.with_name(path.name + ".bak").write_bytes(path.read_bytes())
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(out)
+    with tmp.open("w", encoding="utf-8", newline="") as f:
+        f.write(out)
     os.replace(tmp, path)
     return values_of(raw)
 

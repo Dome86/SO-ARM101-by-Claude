@@ -44,8 +44,10 @@ class AgentSession:
         self._session_id: str | None = None
         self._queue: asyncio.Queue = asyncio.Queue()
         self.running = False
+        self._cancelled = False  # STOP was pressed since the task was handed over
         self.turns = 0
         self.total_cost = 0.0
+        self._reported_cost = 0.0  # the running total in Claude's last result message
         self._worker = asyncio.create_task(self._work())
 
     # ------------------------------------------------------------------ events
@@ -61,14 +63,20 @@ class AgentSession:
             raise RuntimeError("A task is already running.")
         if self.robot.stop_event.is_set():
             raise RuntimeError("STOP is active. Release it first.")
-        self.running = True
+        self.running, self._cancelled = True, False
         self.emit({"type": "user", "text": display or prompt})
         self.emit({"type": "status", "running": True})
         self._queue.put_nowait(("task", prompt, model, effort))
 
     async def stop(self) -> None:
         """STOP button: halt the arm immediately and interrupt Claude."""
-        self.robot.stop()
+        self._cancelled = self.running
+        try:
+            self.robot.stop()
+        finally:  # whatever the arm answers, Claude is interrupted
+            await self._interrupt()
+
+    async def _interrupt(self) -> None:
         if self.running and self._client is not None:
             try:
                 await self._client.interrupt()
@@ -93,7 +101,7 @@ class AgentSession:
                 elif cmd[0] == "reset":
                     await self._disconnect()
                     self._session_id = None
-                    self.turns, self.total_cost = 0, 0.0
+                    self.turns, self.total_cost, self._reported_cost = 0, 0.0, 0.0
                     self.toolbox.reset_namespace()
                     self.emit({"type": "reset"})
             except asyncio.CancelledError:
@@ -102,9 +110,8 @@ class AgentSession:
                 log.exception("agent worker")
                 self.emit({"type": "error", "text": f"{type(e).__name__}: {e}"})
 
-    def _options(self, model: str, effort: str) -> ClaudeAgentOptions:
-        workdir = Path(self.cfg.data_dir) / "agent"
-        workdir.mkdir(parents=True, exist_ok=True)
+    def _context(self) -> str:
+        """What the system prompt says about this session: cameras and their calibration, the scene, a running chess game."""
         b = self.robot.backend
         chess = None
         if self.chess is not None and self.chess.active:
@@ -113,9 +120,13 @@ class AgentSession:
                 f"a board with {g.square * 1000:.0f} mm squares lies in front of the arm (nearest edge at x = {g.x0}); "
                 f"captured pieces go into the box at x = {g.bin[0]}, y = {g.bin[1]}. The board camera is '{g.camera}'."
             )
-        context = session_context(
+        return session_context(
             b.name, b.camera_names, [c for c in b.camera_names if self.calibration.has(c)], getattr(b, "scene", None), self.robot.limits, chess
         )
+
+    def _options(self, model: str, effort: str, context: str) -> ClaudeAgentOptions:
+        workdir = Path(self.cfg.data_dir) / "agent"
+        workdir.mkdir(parents=True, exist_ok=True)
         return ClaudeAgentOptions(
             system_prompt=SYSTEM_PROMPT + context,
             model=model,
@@ -136,11 +147,25 @@ class AgentSession:
             stderr=lambda line: log.debug("claude: %s", line),
         )
 
-    async def _connect(self, model: str, effort: str) -> None:
+    async def _connect(self, model: str, effort: str, context: str) -> None:
         await self._disconnect()
-        self._client = ClaudeSDKClient(self._options(model, effort))
+        self._client = ClaudeSDKClient(self._options(model, effort, context))
         await self._client.connect()
-        self._client_key = (model, effort)
+        self._client_key = (model, effort, context)
+
+    def _cost_of_turn(self, reported: float | None) -> float | None:
+        """The cost of the task that just ended, from the running total that Claude reports with every result.
+
+        The total counts up for as long as one connection lasts. A new connection (another model or effort, a
+        changed scene, after an error) may start from zero again or carry the old total on: a total that
+        has not gone down is taken as carried on.
+        """
+        if reported is None:
+            return None
+        cost = reported - self._reported_cost if reported >= self._reported_cost else reported
+        self._reported_cost = reported
+        self.total_cost += cost
+        return cost
 
     async def _disconnect(self) -> None:
         client, self._client, self._client_key = self._client, None, None
@@ -153,9 +178,15 @@ class AgentSession:
     async def _run_task(self, prompt: str, model: str, effort: str) -> None:
         started, moving0 = time.monotonic(), self.robot.moving_time
         try:
-            if self._client is None or self._client_key != (model, effort):
+            # the system prompt describes the session (calibrated cameras, the scene, a chess game): when that
+            # has changed, connect anew so that Claude is told; the conversation itself is kept
+            context = self._context()
+            if self._client is None or self._client_key != (model, effort, context):
                 self.emit({"type": "info", "text": f"Connecting to Claude ({model}, effort {effort}) …"})
-                await self._connect(model, effort)
+                await self._connect(model, effort, context)
+            if self._cancelled:  # STOP while connecting: there was nothing to interrupt yet
+                self.emit({"type": "info", "text": "The task was stopped before Claude started on it."})
+                return
             await self._client.query(prompt)
             async for msg in self._client.receive_response():
                 if isinstance(msg, AssistantMessage):
@@ -171,8 +202,7 @@ class AgentSession:
                 elif isinstance(msg, ResultMessage):
                     self._session_id = msg.session_id or self._session_id
                     self.turns += 1
-                    cost = msg.total_cost_usd or 0.0
-                    self.total_cost = max(self.total_cost, cost) if cost else self.total_cost
+                    cost = self._cost_of_turn(msg.total_cost_usd)
                     duration = time.monotonic() - started
                     moving = self.robot.moving_time - moving0
                     self.emit(
@@ -183,7 +213,7 @@ class AgentSession:
                             "duration_s": round(duration, 1),
                             "moving_s": round(moving, 1),
                             "thinking_s": round(max(0.0, duration - moving), 1),
-                            "cost_usd": round(cost, 4) if cost else None,
+                            "cost_usd": round(cost, 4) if cost else None,  # of this task; the conversation's total is in the state
                             "steps": msg.num_turns,
                         }
                     )

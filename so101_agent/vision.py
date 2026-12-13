@@ -9,11 +9,16 @@ table are corrected for parallax.
 from __future__ import annotations
 
 import json
+import logging
+import math
+import os
 import threading
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 
 def fit_projection(xyz: np.ndarray, uv: np.ndarray) -> np.ndarray:
@@ -49,13 +54,30 @@ class CameraCalibration:
         self.path = path
         self._lock = threading.Lock()
         self.data: dict[str, dict] = {}
+        self.problem: str | None = None  # why a stored calibration could not be used
         if path is not None and path.is_file():
-            self.data = json.loads(path.read_text())
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
+                    raise ValueError("not a table of cameras")
+                self.data = data
+            except (OSError, ValueError) as e:
+                # The app starts all the same, with uncalibrated cameras. The file is kept under another name:
+                # the next calibration would otherwise write over it.
+                aside = path.with_name(path.name + ".unreadable")
+                try:
+                    os.replace(path, aside)
+                except OSError:
+                    aside = path
+                self.problem = f"The stored camera calibration could not be read ({e}); the cameras have to be calibrated again. The file is kept as {aside.name}."
+                log.warning("%s", self.problem)
 
     def _save(self) -> None:
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(self.data, indent=2))
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)  # never a half-written file, also if the app is ended right now
 
     # ------------------------------------------------------------ setup
     def set_projection(self, camera: str, p: np.ndarray, table_z: float = 0.0) -> None:
@@ -65,11 +87,14 @@ class CameraCalibration:
         with self._lock:
             self.data[camera] = {"H": (h / h[2, 2]).tolist(), "camera_position": centre.tolist(), "points": [], "table_z": table_z}
 
-    def add_point(self, camera: str, u: float, v: float, x: float, y: float) -> int:
-        """Add a correspondence: pixel (u, v) shows the table point (x, y). Returns the number of points."""
+    def add_point(self, camera: str, u: float, v: float, x: float, y: float, z: float | None = None) -> int:
+        """Add a correspondence: pixel (u, v) shows the point (x, y, z) of the robot frame. Returns the number of points.
+
+        Without z the point is taken to lie on the table.
+        """
         with self._lock:
             entry = self.data.setdefault(camera, {"points": []})
-            entry["points"].append([float(u), float(v), float(x), float(y)])
+            entry.setdefault("points", []).append([float(u), float(v), float(x), float(y)] + ([] if z is None else [float(z)]))
             return len(entry["points"])
 
     def clear(self, camera: str) -> None:
@@ -77,20 +102,67 @@ class CameraCalibration:
             self.data.pop(camera, None)
             self._save()
 
-    def solve(self, camera: str) -> dict:
-        """Fit the homography from the collected points (at least 4, better 6-9 spread over the table)."""
+    def solve(self, camera: str, table_z: float = 0.0) -> dict:
+        """Calibrate from the collected points.
+
+        With points at two heights (at least 8 in all) the full projection is fitted: that is exact for any
+        camera and also tells where the camera is. Points in one plane only give the mapping of that plane
+        (at least 4, better 6-8): exact if they lie on the table, and off by up to their height above it for
+        a camera that looks at the table at an angle - the result says so.
+
+        The error reported is that of each point predicted from the others, not of the fit to itself (which
+        would be 0 for any four points).
+        """
         with self._lock:
-            pts = np.array(self.data.get(camera, {}).get("points", []), dtype=float)
-            if len(pts) < 4:
-                raise ValueError(f"need at least 4 calibration points for camera {camera!r}, have {len(pts)}")
-            h, _ = cv2.findHomography(pts[:, 2:4], pts[:, 0:2], method=0)
-            if h is None:
+            raw = list(self.data.get(camera, {}).get("points", []))
+        if len(raw) < 4:
+            raise ValueError(f"need at least 4 calibration points for camera {camera!r}, have {len(raw)}")
+        pts = np.array([[*p[:4], p[4] if len(p) > 4 else table_z] for p in raw], dtype=float)
+        hull = cv2.convexHull(pts[:, 2:4].astype(np.float32))
+        if cv2.contourArea(hull) < 0.006:  # 60 cm2: e.g. a triangle with 11 cm sides
+            raise ValueError("the calibration points lie too close together (or on one line): spread them over the area the arm works in")
+        heights = pts[:, 4] - table_z
+        if len(pts) >= 8 and np.ptp(heights) > 0.03:
+            try:
+                out = {**self.solve_projection(camera, pts.tolist(), table_z), "method": "projection"}
+            except (ValueError, np.linalg.LinAlgError) as e:
+                raise ValueError(f"the calibration points do not fit together ({e}): reset and take them again") from None
+            with self._lock:
+                self.data[camera]["points"] = raw  # more can be added and the fit repeated
+                self._save()
+            return out
+
+        def fit(sel: np.ndarray) -> np.ndarray:
+            h, _ = cv2.findHomography(sel[:, 2:4], sel[:, 0:2], method=0)
+            if h is None or not np.all(np.isfinite(h)):
                 raise ValueError("the calibration points are degenerate (e.g. all on one line)")
-            self.data[camera]["H"] = h.tolist()
+            return h
+
+        h = fit(pts)
+        err = []
+        if len(pts) >= 5:
+            for i in range(len(pts)):  # each point predicted from a fit without it
+                try:
+                    p = np.linalg.solve(fit(np.delete(pts, i, axis=0)), np.r_[pts[i, 0:2], 1.0])
+                    err.append(float(np.linalg.norm(p[:2] / p[2] - pts[i, 2:4])))
+                except (ValueError, np.linalg.LinAlgError):
+                    err.append(math.inf)
+        with self._lock:
+            # what an earlier calibration knew about where the camera is no longer holds
+            self.data[camera] = {"H": h.tolist(), "points": raw, "table_z": table_z}
             self._save()
-        back = np.array([self.pixel_to_table(camera, u, v) for u, v in pts[:, :2]])
-        err = np.linalg.norm(back - pts[:, 2:4], axis=1)
-        return {"points": len(pts), "mean_error_mm": round(float(err.mean()) * 1000, 1), "max_error_mm": round(float(err.max()) * 1000, 1)}
+        out: dict = {"points": len(pts), "method": "plane"}
+        if err and np.all(np.isfinite(err)):
+            out |= {"mean_error_mm": round(float(np.mean(err)) * 1000, 1), "max_error_mm": round(float(np.max(err)) * 1000, 1)}
+        else:
+            out["note"] = "Too few points to say how good this calibration is: take at least 6."
+        above = float(np.mean(heights))
+        if above > 0.004:
+            out["note"] = (
+                f"All points were taken about {above * 1000:.0f} mm above the table. If the camera looks at the table at an angle, positions "
+                f"on the table are off by up to about that much. Take points at both heights (at least 8) for an exact calibration."
+            )
+        return out
 
     def solve_projection(self, camera: str, points: list, table_z: float = 0.0) -> dict:
         """Calibrate from points in space: each entry is [u, v, x, y, z] (pixel and robot coordinates in metres).
@@ -102,8 +174,11 @@ class CameraCalibration:
         pts = np.array(points, dtype=float)
         if pts.ndim != 2 or pts.shape[1] != 5 or len(pts) < 8:
             raise ValueError("need at least 8 points [u, v, x, y, z]")
-        if np.linalg.matrix_rank(np.c_[pts[:, 2:5] - pts[:, 2:5].mean(0)], tol=0.01) < 3:
-            raise ValueError("the points all lie in one plane (within 1 cm); add points at other heights")
+        if not np.all(np.isfinite(pts)):
+            raise ValueError("the points must be numbers")
+        # distance of the points from the plane that fits them best (root mean square)
+        if np.linalg.svd(pts[:, 2:5] - pts[:, 2:5].mean(0), compute_uv=False)[-1] / math.sqrt(len(pts)) < 0.004:
+            raise ValueError("the points all lie in one plane (within a few millimetres); add points at other heights")
         p = fit_projection(pts[:, 2:5], pts[:, 0:2])
         err_px = np.linalg.norm(project_points(p, pts[:, 2:5]) - pts[:, 0:2], axis=1)
         loo = []
@@ -161,27 +236,42 @@ class CameraCalibration:
             return img
         h, w = img.shape[:2]
 
+        hm = self._h(camera)
+        far = 20 * max(h, w)
+
         def px(x, y):
-            u, v = self.table_to_pixel(camera, x, y)
+            """Pixel of a table point, or None if the camera cannot see it (behind it, or beyond its horizon)."""
+            p = hm @ np.array([x, y, 1.0])
+            if abs(p[2]) < 1e-9:
+                return None
+            u, v = p[0] / p[2], p[1] / p[2]
+            if not (math.isfinite(u) and math.isfinite(v)) or abs(u) > far or abs(v) > far:
+                return None
             return int(round(u)), int(round(v))
+
+        def line(a, b, color):
+            if a is not None and b is not None:
+                cv2.line(overlay, a, b, color, 1, cv2.LINE_AA)
 
         xs = np.arange(x_range[0], x_range[1] + 1e-9, step)
         ys = np.arange(y_range[0], y_range[1] + 1e-9, step)
         overlay = img.copy()
-        for x in xs:
-            cv2.line(overlay, px(x, y_range[0]), px(x, y_range[1]), (255, 255, 0), 1, cv2.LINE_AA)
+        for x in xs:  # in pieces: a line that runs past the horizon is then drawn as far as it can be seen
+            for y0, y1 in zip(ys[:-1], ys[1:]):
+                line(px(x, y0), px(x, y1), (255, 255, 0))
         for y in ys:
-            cv2.line(overlay, px(x_range[0], y), px(x_range[1], y), (255, 0, 255), 1, cv2.LINE_AA)
+            for x0, x1 in zip(xs[:-1], xs[1:]):
+                line(px(x0, y), px(x1, y), (255, 0, 255))
         img = cv2.addWeighted(overlay, 0.6, img, 0.4, 0)
         font = cv2.FONT_HERSHEY_SIMPLEX
         for x in xs:
-            u, v = px(x, y_range[0])
-            if 0 <= u < w and 0 <= v < h:
-                _label(img, f"x{x * 100:.0f}", (u + 3, v - 3), font, (120, 120, 0))
+            at = px(x, y_range[0])
+            if at and 0 <= at[0] < w and 0 <= at[1] < h:
+                _label(img, f"x{x * 100:.0f}", (at[0] + 3, at[1] - 3), font, (120, 120, 0))
         for y in ys:
-            u, v = px(x_range[1], y)
-            if 0 <= u < w and 0 <= v < h:
-                _label(img, f"y{y * 100:+.0f}", (u - 14, v + 12), font, (150, 0, 150))
+            at = px(x_range[1], y)
+            if at and 0 <= at[0] < w and 0 <= at[1] < h:
+                _label(img, f"y{y * 100:+.0f}", (at[0] - 14, at[1] + 12), font, (150, 0, 150))
         return img
 
 

@@ -9,8 +9,9 @@ The operator sees your messages, your tool calls and the camera images live in a
 
 ## The arm
 
-- Robot frame: origin at the bottom centre of the base, x forward, y to the robot's left, z up. The table surface is z = 0. \
-All lengths are metres, all angles degrees.
+- Robot frame: origin at the bottom centre of the base, x forward, y to the robot's left, z up. The table surface is z = 0 \
+unless "This session" below gives another height; then every z in this text and every default z of the tools is to be \
+raised by it. All lengths are metres, all angles degrees.
 - TCP = the grasp centre between the jaws. `pitch` is the angle of the gripper below horizontal (90 = pointing straight down, \
 0 = horizontal). `roll` is the wrist_roll joint. The arm has only 5 axes: the gripper always points away from the base, \
 its yaw cannot be chosen.
@@ -85,10 +86,12 @@ unsure about; there is no need to rebuild `pick` or `place` from single moves ju
 - This arm is small and its motors get hot when it stays stretched out. Do not leave it extended while you think for long; \
 when it has been idle for a while it is folded back to 'home' automatically and you are told so in the next tool result.
 - If the operator presses STOP, your motion is aborted and you are told. Do not try to continue; say briefly what state things are in.
-- If a camera you need is not calibrated, you can calibrate it yourself: move the closed gripper to several known table positions \
-spread over the workspace (TCP about 15 mm above the table), find the gripper tip in the image each time (for example by differencing \
-against an image without the arm), record the pairs with `cam.calibration_add_point` and fit with `cam.calibration_solve`; then check \
-the result against a few fresh positions. Tell the operator when you do this, because it takes a while.
+- If a camera you need is not calibrated, you can calibrate it yourself: move the closed gripper (pointing down) to at least 8 \
+positions spread over the workspace, half of them about 2 cm and half about 7 cm above the table, find the tip of the fixed jaw in \
+the image each time (for example by differencing against an image without the arm), record each pixel with the tip's position \
+from `robot.state()["tip"]` (x, y and z - the tip is not the TCP) using `cam.calibration_add_point`, and fit with \
+`cam.calibration_solve`, which also reports the error; then check the result against a few fresh positions. Tell the operator when \
+you do this, because it takes a while.
 
 ## Chess
 

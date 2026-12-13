@@ -41,6 +41,7 @@ class Camera:
         self._lock = threading.Lock()
         self._running = False
         self._cap: cv2.VideoCapture | None = None
+        self._thread: threading.Thread | None = None
 
     def start(self) -> None:
         self._cap = cv2.VideoCapture(self.index)
@@ -52,7 +53,8 @@ class Camera:
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._size[0])
         self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._size[1])
         self._running = True
-        threading.Thread(target=self._loop, name=f"camera-{self.name}", daemon=True).start()
+        self._thread = threading.Thread(target=self._loop, name=f"camera-{self.name}", daemon=True)
+        self._thread.start()
 
     def _loop(self) -> None:
         rotations = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
@@ -77,9 +79,12 @@ class Camera:
 
     def stop(self) -> None:
         self._running = False
-        time.sleep(0.1)
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)  # the camera is not released under a read that is still running
+            self._thread = None
         if self._cap is not None:
             self._cap.release()
+            self._cap = None
 
 
 class RealBackend(Backend):
@@ -192,7 +197,15 @@ class RealBackend(Backend):
                 # hold the present position: never jump to an old goal
                 raw = self.bus.sync_read("Present_Position", normalize=False, num_retry=3)
                 self.bus.sync_write("Goal_Position", {j: int(raw[j]) for j in JOINTS}, normalize=False)
-                self.bus.enable_torque(num_retry=2)
+                try:
+                    self.bus.enable_torque(num_retry=2)
+                except Exception:
+                    # some motors may be on now and others not: an arm in that state is neither held nor free
+                    try:
+                        self.bus.disable_torque(num_retry=2)
+                    except Exception:  # noqa: BLE001 - the first error is the one to report
+                        log.warning("could not switch the motors off again after a failed switch-on", exc_info=True)
+                    raise
             else:
                 self.bus.disable_torque(num_retry=2)
         self._torque = on

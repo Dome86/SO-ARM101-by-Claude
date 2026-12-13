@@ -38,6 +38,7 @@
   .grow { flex: 1; }
   #stop { background: var(--danger); border: 0; color: #fff; font-weight: 800; font-size: 17px; letter-spacing: 1.5px; padding: 11px 34px; border-radius: 10px; box-shadow: 0 0 0 3px #e5484d33; }
   #stop:active { transform: scale(.97); }
+  .stopbtn { background: var(--danger); border: 0; color: #fff; font-weight: 800; letter-spacing: 1px; }
   #release { display: none; background: #33290f; border-color: var(--warn); color: var(--warn); font-weight: 600; }
   body.stopped #release { display: inline-block; }
   body.stopped header { background: #3a1a1c; }
@@ -180,20 +181,20 @@
 <header>
   <h1>SO-101 · Claude</h1>
   <div class="seg" id="tabs" role="tablist">
-    <button role="tab" data-tab="control" class="sel" aria-selected="true">Control</button>
-    <button role="tab" data-tab="config" aria-selected="false">Configuration</button>
+    <button role="tab" id="tab_control" data-tab="control" class="sel" aria-selected="true" aria-controls="control">Control</button>
+    <button role="tab" id="tab_config" data-tab="config" aria-selected="false" aria-controls="config">Configuration</button>
   </div>
   <div class="seg" id="modesw" role="radiogroup" aria-label="What the app drives">
     <button role="radio" data-mode="sim" aria-checked="false" title="Drive the simulated arm">Simulation</button>
     <button role="radio" data-mode="real" aria-checked="false" title="Connect to the real arm (its motors stay off until you switch them on)">Real arm</button>
   </div>
-  <span class="dot" id="conn" title="Connection to the app"></span>
+  <span class="dot" id="conn" role="img" aria-label="Not connected to the app" title="Connection to the app"></span>
   <span class="grow"></span>
   <button id="release" title="Clear STOP so the arm may move again">Release STOP</button>
   <button id="stop" title="Abort the motion immediately (Esc)">STOP</button>
 </header>
 
-<main id="control">
+<main id="control" role="tabpanel" aria-labelledby="tab_control">
   <section class="left">
     <div class="camwrap"><div class="cams" id="cams"></div></div>
 
@@ -276,13 +277,13 @@
   </section>
 </main>
 
-<section id="config" hidden>
+<section id="config" role="tabpanel" aria-labelledby="tab_config" hidden>
   <div class="cfgbar">
     <div class="what">
       <b>Configuration</b> <span class="hint" id="cfgfile"></span>
       <div class="hint">Saved settings take effect when the app connects again: with “Save and reconnect”, with the Simulation / Real arm switch, or at the next start.</div>
     </div>
-    <span class="hint" id="cfgmsg"></span>
+    <span class="hint" id="cfgmsg" role="status"></span>
     <button id="cfgdiscard" disabled>Discard changes</button>
     <button id="cfgsave" disabled>Save</button>
     <button id="cfgapply" class="primary" title="Save, then connect again with the new settings. The motors must be off.">Save and reconnect</button>
@@ -375,18 +376,23 @@
 
 <dialog id="lightbox"><img alt=""></dialog>
 
-<dialog id="askdlg">
+<dialog id="promodlg" aria-labelledby="promotitle">
+  <h3 id="promotitle" style="margin:0 0 10px">Promote the pawn to …</h3>
+  <div class="row"><button data-piece="q">Queen</button><button data-piece="r">Rook</button><button data-piece="b">Bishop</button><button data-piece="n">Knight</button></div>
+</dialog>
+
+<dialog id="askdlg" aria-labelledby="asktitle">
   <h3 id="asktitle"></h3>
   <p id="asktext"></p>
   <div class="row"><span class="grow"></span><button id="askcancel">Cancel</button><button id="askok" class="primary">OK</button></div>
 </dialog>
 
-<dialog id="caldlg">
-  <h3 style="margin:0 0 4px">Calibrate camera “<span id="calname"></span>”</h3>
+<dialog id="caldlg" aria-labelledby="caltitle">
+  <h3 id="caltitle" style="margin:0 0 4px">Calibrate camera “<span id="calname"></span>”</h3>
   <ol class="steps">
-    <li>“Go to next point”: the arm moves the closed gripper to just above the table.</li>
-    <li>Click exactly on the <b>gripper tip</b> in the image. At least 4 points, ideally 6–8.</li>
-    <li>“Compute and save”.</li>
+    <li>Clear the table in front of the arm. “Go to next point”: the arm moves the closed gripper to a point above the table – low and higher up in turn.</li>
+    <li>Click exactly on the <b>gripper tip</b> in the image. At least 8 points, ideally 12–16.</li>
+    <li>“Compute and save”. The error shown is that of each point predicted from the others.</li>
   </ol>
   <img id="calimg" alt="Camera image">
   <div class="row" style="margin-top:10px">
@@ -395,6 +401,7 @@
     <button id="calclear">Reset</button>
     <span id="calinfo" class="hint"></span>
     <span class="grow"></span>
+    <button id="calstop" class="stopbtn" title="Abort the motion immediately (Esc)">STOP</button>
     <button id="calclose">Close</button>
   </div>
 </dialog>
@@ -407,7 +414,11 @@ let info = null, state = null, running = false;
 async function api(path, body, method) {
   const res = await fetch(path, { method: method || (body === undefined ? 'GET' : 'POST'), headers: body === undefined ? {} : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || res.statusText);
+  if (!res.ok) {
+    const d = data.detail;
+    const e = new Error(typeof d === 'string' ? d : Array.isArray(d) ? d.map((x) => x.msg || JSON.stringify(x)).join('; ') : d ? JSON.stringify(d) : res.statusText);
+    e.status = res.status; throw e;
+  }
   return data;
 }
 const act = (fn) => async (...a) => { try { await fn(...a); } catch (e) { addMsg('error', e.message); } };
@@ -459,7 +470,7 @@ function addToolResult(ev) {
 }
 function addResult(ev) {
   const parts = [ev.is_error ? 'Aborted' : 'Done', `${ev.duration_s} s`, `of which ${ev.moving_s} s moving`];
-  if (ev.cost_usd != null) parts.push(`$${ev.cost_usd.toFixed(2)}`);
+  if (ev.cost_usd != null) parts.push(`$${ev.cost_usd.toFixed(ev.cost_usd < 0.1 ? 3 : 2)}`);
   $('empty')?.remove(); log.append(el('div', 'result' + (ev.is_error ? ' bad' : ''), parts.join(' · '))); scroll();
 }
 function handle(ev) {
@@ -484,6 +495,8 @@ function setRunning(r) { running = r; document.body.classList.toggle('running', 
 function setState(s) {
   state = s; const r = s.robot || {};
   document.body.classList.toggle('stopped', !!r.stopped);
+  $('motors').textContent = r.motors_on ? 'Motors off' : 'Motors on';
+  $('motors').classList.toggle('on', !!r.motors_on);
   if (r.error) { $('joints').textContent = r.error; $('joints').className = 'joints warn'; return; }
   $('joints').className = 'joints';
   const t = r.tcp || {};
@@ -495,8 +508,6 @@ function setState(s) {
   const temps = Object.values(r.health?.temperature_c || {}).filter((v) => v != null);
   $('st').textContent = temps.length ? Math.max(...temps).toFixed(0) + ' °C' : '–';
   $('st').className = temps.length && Math.max(...temps) >= 60 ? 'warn' : '';
-  $('motors').textContent = r.motors_on ? 'Motors off' : 'Motors on';
-  $('motors').classList.toggle('on', !!r.motors_on);
   $('joints').textContent = Object.entries(r.joints_deg || {}).map(([k, v]) => `${k.replace('shoulder_', 's_').replace('_flex', '').replace('wrist_', 'w_')} ${v.toFixed(0)}°`).join('  ·  ');
   setChess(s.chess);
   const a = s.agent || {};
@@ -547,13 +558,23 @@ function setChess(c) {
     sq.onclick = act(async () => {
       if (!canMove) return;
       if (chessFrom && targets.has(name)) {
-        const uci = chessFrom + name; chessFrom = null;
-        const promo = chess.legal_moves.includes(uci + 'q') ? 'q' : '';
+        const uci = chessFrom + name; chessFrom = null; chessKey = ''; setChess(chess);   // the selection is used up, whatever comes of the move
+        const promo = chess.legal_moves.includes(uci + 'q') ? await choosePromotion() : '';
+        if (promo === null) return;
         await api('/api/chess/move', { uci: uci + promo, model: $('model').value, effort: $('effort').value });
       } else { chessFrom = own && name !== chessFrom ? name : null; chessKey = ''; setChess(chess); }
     });
     board.append(sq);
   }
+}
+
+function choosePromotion() {
+  return new Promise((resolve) => {
+    const d = $('promodlg'); d.returnValue = '';
+    for (const b of d.querySelectorAll('button')) b.onclick = () => d.close(b.dataset.piece);
+    d.onclose = () => resolve(d.returnValue || null);
+    d.showModal();
+  });
 }
 
 // ---------------------------------------------------------------- cameras
@@ -576,18 +597,40 @@ function startCamera(name) {
 }
 
 // ---------------------------------------------------------------- websocket
+let connections = 0;
 function connect() {
-  const ws = new WebSocket(`ws://${location.host}/ws`);
-  ws.onopen = () => { $('conn').classList.add('live'); log.querySelectorAll('.msg, .tool, .result').forEach((n) => n.remove()); openTools = []; };
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+  ws.onopen = () => {
+    $('conn').classList.add('live'); $('conn').ariaLabel = 'Connected to the app'; log.querySelectorAll('.msg, .tool, .result').forEach((n) => n.remove()); openTools = [];
+    // connected again: the app may have been restarted meanwhile, with the other arm or other cameras
+    if (connections++) loadInfo().catch(() => {});
+  };
   ws.onmessage = (m) => handle(JSON.parse(m.data));
-  ws.onclose = () => { $('conn').classList.remove('live'); setTimeout(connect, 1500); };
+  ws.onclose = () => { $('conn').classList.remove('live'); $('conn').ariaLabel = 'Not connected to the app'; setTimeout(connect, 1500); };
 }
 
 // ---------------------------------------------------------------- controls
 $('stop').onclick = act(() => api('/api/stop', {}));
 $('release').onclick = act(() => api('/api/release', {}));
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) $('stop').click(); });
-$('motors').onclick = act(() => api('/api/motors', { on: !(state?.robot?.motors_on) }));
+$('calstop').onclick = $('stop').onclick;
+// Esc is STOP, also while a dialog is open (which covers the STOP button): then, if the arm may be moving, Esc stops
+// it and the dialog stays; otherwise Esc just closes the dialog.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const dialog = document.querySelector('dialog[open]');
+  if (dialog && !running && !$('calgoto').disabled) return;
+  if (dialog) e.preventDefault();
+  $('stop').click();
+}, true);
+$('motors').onclick = act(async () => {
+  if ($('motors').textContent === 'Motors on') return api('/api/motors', { on: true });   // the button does what it says
+  try { await api('/api/motors', { on: false }); }
+  catch (e) {
+    if (e.status !== 424) throw e;
+    if (await ask('The motors are still on', e.message + '\n\nYou can switch them off where the arm stands. It will then drop: hold it, or make sure it can fall without harm.', 'Switch off without parking'))
+      await api('/api/motors', { on: false, park: false });
+  }
+});
 $('home').onclick = act(() => api('/api/pose', { name: 'home' }));
 $('rest').onclick = act(() => api('/api/pose', { name: 'rest' }));
 $('simreset').onclick = act(() => api('/api/sim/reset', { scene: $('scene').value }));
@@ -596,7 +639,7 @@ $('new').onclick = act(() => api('/api/new', {}));
 const chessOpts = () => ({ model: $('model').value, effort: $('effort').value });
 $('chessnew').onclick = act(async () => {
   $('chessnew').disabled = true; chessFrom = null;
-  try { await api('/api/chess/new', { human: $('chesshuman').value, ...chessOpts() }); } finally { $('chessnew').disabled = false; }
+  try { await api('/api/chess/new', { human: $('chesshuman').value, ...chessOpts() }); } finally { $('chessnew').disabled = running; }
 });
 $('chessdetect').onclick = act(() => api('/api/chess/move', chessOpts()));
 $('chessgo').onclick = act(() => api('/api/chess/go', chessOpts()));
@@ -628,12 +671,14 @@ $('caldlg').onclose = () => clearInterval(calTimer);
 $('calgoto').onclick = act(async () => { $('calgoto').disabled = true; try { await api(`/api/calibration/${$('calcam').value}/goto`, {}); } finally { $('calgoto').disabled = false; } });
 $('calimg').onclick = act(async (e) => {
   const img = $('calimg'), r = img.getBoundingClientRect();
+  if (!img.naturalWidth) return;   // no picture yet: there is nothing to click on
   const u = (e.clientX - r.left) * img.naturalWidth / r.width, v = (e.clientY - r.top) * img.naturalHeight / r.height;
   await api(`/api/calibration/${$('calcam').value}/point`, { u, v }); await calRefresh();
 });
 $('calsolve').onclick = act(async () => {
   const res = await api(`/api/calibration/${$('calcam').value}/solve`, {});
-  await calRefresh(); $('calinfo').textContent += ` · mean error ${res.mean_error_mm} mm (max ${res.max_error_mm} mm)`;
+  await calRefresh();
+  $('calinfo').textContent += (res.mean_error_mm != null ? ` · mean error ${res.mean_error_mm} mm (max ${res.max_error_mm} mm)` : '') + (res.note ? ` · ${res.note}` : '');
 });
 $('calclear').onclick = act(async () => { await api(`/api/calibration/${$('calcam').value}`, undefined, 'DELETE'); await calRefresh(); });
 
@@ -724,6 +769,13 @@ function cfgPorts(ports, selected) {
   }
   if (selected && !found) sel.append(new Option(selected + ' – not connected', selected, false, true));
   sel.append(new Option(selected || sel.options.length ? 'Enter a name …' : 'No USB serial adapter found – enter a name …', '__manual', false, !selected && !sel.options.length));
+  if (!selected && sel.options.length > 1) {
+    // No port is saved yet. A single adapter is most likely the arm: it is offered, as a change still to be saved.
+    // With several, the choice is the operator's.
+    const usb = ports.filter((p) => p.usb && p.connected);
+    if (usb.length === 1) sel.value = usb[0].device;
+    else sel.prepend(new Option('Choose a port …', '', false, true));
+  }
   sel.dataset.connected = JSON.stringify(ports.filter((p) => p.connected).map((p) => p.device));
   $('c_port_manual_wrap').hidden = sel.value !== '__manual';
   cfgPortStatus();
@@ -780,7 +832,7 @@ function cfgFill(c) {
   cfgMark();
 }
 function cfgCollect() {
-  const cameras = {};
+  const cameras = Object.create(null);   // a camera may be called anything, also "constructor"
   for (const tr of $('c_cams').tBodies[0].rows) {
     let name = tr.querySelector('.cname').value.trim() || '(no name)';
     while (name in cameras) name += ' (again)';   // the server refuses the name and says why
@@ -788,7 +840,7 @@ function cfgCollect() {
   }
   const offsets = {}, limits = {};
   for (const tr of $('c_joints').tBodies[0].rows) {
-    const off = numberOf(tr.querySelector('.joff')); if (off) offsets[tr.dataset.joint] = off;
+    const off = numberOf(tr.querySelector('.joff')); if (off) offsets[tr.dataset.joint] = off;   // 0 = no correction; a 0 written in the file stays there
     const lo = tr.querySelector('.jmin'), hi = tr.querySelector('.jmax');
     if (lo && (lo.value.trim() !== '' || hi.value.trim() !== '')) limits[tr.dataset.joint] = [numberOf(lo), numberOf(hi)];
   }
@@ -810,7 +862,8 @@ async function cfgScanPorts() {
   return usb.length;
 }
 async function cfgLoad() {
-  try { cfgFill(await api('/api/config')); await cfgScanPorts(); cfgSaved = JSON.stringify(cfgCollect()); cfgMark(); }
+  // what was loaded is the reference: a port that the scan offers on its own counts as a change to be saved
+  try { cfgFill(await api('/api/config')); await cfgScanPorts(); cfgMark(); }
   catch (e) { cfgMsg(e.message, 'bad'); }
 }
 async function cfgSave() {
@@ -818,7 +871,7 @@ async function cfgSave() {
   try {
     const c = await api('/api/config', { values: cfgCollect() }, 'PUT');
     const port = cfgPort(); cfgFill(c); await cfgScanPorts().catch(() => cfgPorts([], port));
-    cfgSaved = JSON.stringify(cfgCollect()); cfgMark();
+    cfgMark();
     cfgMsg(`Saved to ${c.file}.`, 'good');
     return true;
   } catch (e) { cfgMsg(e.message, 'bad'); return false; }
@@ -893,7 +946,8 @@ async function loadInfo() {
   setState(await api('/api/state'));
 }
 (async () => {
-  await loadInfo();
+  // the app may be busy for a moment (connecting to the arm): keep trying instead of staying empty
+  for (;;) { try { await loadInfo(); break; } catch (e) { await new Promise((r) => setTimeout(r, 1500)); } }
   connect();
   if (location.hash === '#config') showTab('config');
 })();

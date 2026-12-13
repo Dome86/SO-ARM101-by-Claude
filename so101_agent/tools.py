@@ -24,6 +24,18 @@ MAX_TEXT = 8000
 WRIST_CAMERA = "wrist"  # the camera on the gripper, if there is one
 
 
+def _as_picture(image) -> np.ndarray:
+    """What the agent hands to show(): masks and float images are common, and JPEG wants 8-bit."""
+    image = np.asarray(image)
+    if image.dtype == bool:
+        image = image.astype(np.uint8) * 255
+    elif image.dtype != np.uint8:
+        image = np.clip(image, 0, 255).astype(np.uint8)
+    if image.ndim not in (2, 3) or image.size == 0:
+        raise ValueError(f"an image is a 2-D or 3-D array, not shape {image.shape}")
+    return np.ascontiguousarray(image)
+
+
 def _num(desc: str) -> dict:
     return {"type": "number", "description": desc}
 
@@ -37,7 +49,7 @@ class Toolbox:
         self.calibration = calibration
         self.emit = emit  # sends an event to the user interface (thread-safe)
         self.api = RobotAPI(robot)
-        self.cam = CameraAPI(robot.backend, calibration)
+        self.cam = CameraAPI(robot.backend, calibration, robot.limits.table_z)
         self.reset_namespace()
 
     def reset_namespace(self) -> None:
@@ -57,7 +69,11 @@ class Toolbox:
         content: list[dict] = [{"type": "text", "text": text}]
         shown = []
         for caption, image in (images or [])[:MAX_IMAGES]:
-            data = base64.b64encode(to_jpeg(image, quality=80, max_side=768)).decode()
+            try:
+                data = base64.b64encode(to_jpeg(_as_picture(image), quality=80, max_side=768)).decode()
+            except Exception as e:  # noqa: BLE001 - the text of the result is still worth having
+                content.append({"type": "text", "text": f"[{caption or 'image'}: cannot be shown as a picture ({type(e).__name__}: {e})]"})
+                continue
             if caption:
                 content.append({"type": "text", "text": caption})
             content.append({"type": "image", "data": data, "mimeType": "image/jpeg"})
@@ -65,10 +81,19 @@ class Toolbox:
         self.emit({"type": "tool_result", "name": name, "text": text, "images": shown, "is_error": is_error})
         return {"content": content, "is_error": is_error}
 
+    async def _thread(self, fn: Callable[[], Any]) -> Any:
+        """Run blocking work of one tool call in a thread, as one command of the arm: a STOP ends it for good."""
+
+        def run():
+            with self.robot.command():
+                return fn()
+
+        return await asyncio.to_thread(run)
+
     async def _call(self, name: str, fn: Callable[[], Any]) -> dict:
         """Run a blocking robot call in a thread and turn its outcome into a tool result."""
         try:
-            out = await asyncio.to_thread(fn)
+            out = await self._thread(fn)
             return self._result(name, json.dumps(out, default=float))
         except RobotError as e:
             return self._result(name, f"{type(e).__name__}: {e}", is_error=True)
@@ -135,8 +160,8 @@ class Toolbox:
                 return images
 
             try:
-                images = await asyncio.to_thread(run)
-                return self._result("look", json.dumps(await asyncio.to_thread(api.state), default=float), images)
+                images = await self._thread(run)
+                return self._result("look", json.dumps(await self._thread(api.state), default=float), images)
             except Exception as e:  # noqa: BLE001
                 return self._result("look", f"{type(e).__name__}: {e}", is_error=True)
 
@@ -189,7 +214,9 @@ class Toolbox:
             },
         )
         async def gripper(args):
-            return await self._call("gripper", lambda: api.gripper(args.get("percent", 0.0), args.get("force"), args.get("width")))
+            if args.get("percent") is None and args.get("width") is None:  # not "closed" by default: that lets go of nothing, but squeezes
+                return self._result("gripper", "Say how far the gripper should open: percent (0 = closed, 100 = fully open) or width in metres.", is_error=True)
+            return await self._call("gripper", lambda: api.gripper(args.get("percent") or 0.0, args.get("force"), args.get("width")))
 
         @tool(
             "go_pose",
@@ -246,13 +273,17 @@ class Toolbox:
             def run():
                 state = api.approach(args["x"], args["y"], args.get("z", 0.016), args.get("width", 0.03), args.get("roll", 0.0), yaw=args.get("yaw"), height=args.get("height", 0.03), speed=args.get("speed", 1.0))
                 time.sleep(0.3)  # let the picture come to rest
-                return state, [(f"Camera '{n}' with the open gripper above the object:", self.cam.capture(n)) for n in self.cam.names if n == WRIST_CAMERA]
+                if WRIST_CAMERA not in self.cam.names:
+                    return state, [], f" (no camera named '{WRIST_CAMERA}': check with look instead)"
+                try:
+                    return state, [(f"Camera '{WRIST_CAMERA}' with the open gripper above the object:", self.cam.capture(WRIST_CAMERA))], ""
+                except Exception as e:  # noqa: BLE001 - the approach itself worked: say so, and that there is no picture
+                    return state, [], f" (the gripper is in place, but camera '{WRIST_CAMERA}' gave no picture: {e}. Check with look instead.)"
 
             try:
-                state, images = await asyncio.to_thread(run)
+                state, images, note = await self._thread(run)
             except Exception as e:  # noqa: BLE001 - the agent should see every failure
                 return self._result("approach", f"{type(e).__name__}: {e}", is_error=True)
-            note = "" if images else f" (no camera named '{WRIST_CAMERA}': check with look instead)"
             return self._result("approach", json.dumps(state, default=float) + note, images)
 
         @tool(
@@ -284,7 +315,7 @@ class Toolbox:
             {"type": "object", "properties": {"code": {"type": "string", "description": "Python source code"}}, "required": ["code"]},
         )
         async def run_python(args):
-            text, images, failed = await asyncio.to_thread(self._run_python, args.get("code", ""))
+            text, images, failed = await self._thread(lambda: self._run_python(args.get("code", "")))
             return self._result("run_python", text, images, is_error=failed)
 
         def no_chess() -> str | None:
@@ -311,7 +342,7 @@ class Toolbox:
             if problem:
                 return self._result("chess_move", problem, is_error=True)
             try:
-                out = await asyncio.to_thread(self.chess.robot_move, str(args.get("move", "")))
+                out = await self._thread(lambda: self.chess.robot_move(str(args.get("move", ""))))
             except (ChessError, RobotError) as e:
                 return self._result("chess_move", f"{type(e).__name__}: {e}", is_error=True)
             except Exception as e:  # noqa: BLE001

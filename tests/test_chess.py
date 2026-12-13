@@ -1,5 +1,6 @@
 """Chess in the physics simulation: geometry, moving pieces, captures, reading the board with the camera."""
 
+import threading
 import time
 
 import chess
@@ -8,7 +9,7 @@ import pytest
 
 from so101_agent.backends.sim import SimBackend
 from so101_agent.chess_game import ChessError, ChessGame, ChessSetup, square_xy
-from so101_agent.robot import Robot
+from so101_agent.robot import Robot, RobotError
 from so101_agent.vision import CameraCalibration
 
 
@@ -128,3 +129,108 @@ def test_camera_finds_the_humans_move(table):
     time.sleep(0.5)
     with pytest.raises(ChessError, match="a2"):
         game.human_move()
+
+
+def test_a_capture_that_fails_half_way_is_finished_by_playing_it_again(table):
+    backend, robot, game = table
+    game.new_game("white")
+    for uci in ("e2e4", "d7d5", "a2a3"):  # a hand makes the moves up to the capture, for both sides
+        game._apply_human_move(chess.Move.from_uci(uci))
+    victim, transfer = game.bodies[chess.E4], game._transfer
+
+    def gripper_misses(src, dst):
+        raise RobotError("The gripper closed on nothing at d5.")
+
+    game._transfer = gripper_misses
+    with pytest.raises(ChessError, match="e4 was put into the box"):  # the white pawn is gone, the black one has not moved
+        game.robot_move("dxe4")
+    game._transfer = transfer
+    assert game.state()["moves_san"] == "1. e4 d5 2. a3" and game.dropped == 1
+    with pytest.raises(ChessError, match="d5e4 again"):  # no other move fits the board any more
+        game.robot_move("Nf6")
+
+    done = {}
+    mover = threading.Thread(target=lambda: done.update(game.robot_move("dxe4")))
+    mover.start()
+    time.sleep(1.5)  # the arm is busy with the pawn now
+    t0 = time.monotonic()
+    assert game.state()["moves_san"] == "1. e4 d5 2. a3"  # the app is not kept waiting for the state ...
+    assert time.monotonic() - t0 < 0.5
+    mover.join()
+    assert done["played"] == "dxe4" and "expected position" in done["camera_check"]
+    assert game.dropped == 1 and game.state()["moves_san"] == "1. e4 d5 2. a3 dxe4"  # the pawn was not looked for a second time
+    vx, vy, _ = backend.object_positions()[victim]
+    assert abs(vx - game.setup.bin[0]) < game.setup.bin_size / 2 and abs(vy - game.setup.bin[1]) < game.setup.bin_size / 2
+    assert off_centre(backend, game, "e4") < 0.008 and standing(backend, game)
+
+
+def test_a_piece_that_does_not_arrive_still_belongs_to_its_square(table):
+    backend, robot, game = table
+    game.new_game("black")
+    place = robot.place
+
+    def blocked(*args, **kwargs):
+        raise RobotError("The arm was blocked before reaching the target.")
+
+    robot.place = blocked
+    with pytest.raises(ChessError, match="NOT advanced"):
+        game.robot_move("e4")
+    robot.place = place
+    assert chess.E2 in game.heights and chess.E4 not in game.heights  # so the move can simply be played again
+
+
+def test_a_camera_that_cannot_read_the_board_does_not_stop_the_game(table):
+    backend, robot, game = table
+
+    def unreadable(image, robot_color):  # e.g. a camera that looks at the board at a flat angle
+        raise ChessError("The board camera cannot read the starting position reliably.")
+
+    game.reader.learn = unreadable
+    state = game.new_game("white")
+    assert state["active"] and "not used in this game" in state["note"]
+    assert game.human_move("e2e4")["played"] == "e4"
+    assert game.robot_move("e5")["played"] == "e5"  # played blind, at the middle of the squares
+    assert off_centre(backend, game, "e5") < 0.008 and standing(backend, game)
+
+
+def test_a_captured_piece_that_does_not_reach_the_box_can_be_taken_again(table):
+    backend, robot, game = table
+    game.new_game("white")
+    for uci in ("e2e4", "d7d5", "a2a3"):
+        game._apply_human_move(chess.Move.from_uci(uci))
+    place = robot.place
+
+    def stopped_on_the_way(*args, **kwargs):
+        raise RobotError("STOP is active.")
+
+    robot.place = stopped_on_the_way
+    with pytest.raises(ChessError, match="still holding something"):
+        game.robot_move("dxe4")
+    robot.place = place
+    assert chess.E4 in game.heights and game.dropped == 0  # the pawn is in the gripper, not in the box
+    x, y = game.xy(chess.E4)
+    robot.place(x, y, game.setup.surface_z + game.heights[chess.E4] - game.setup.grip_depth + 0.001)  # someone puts it back
+    assert game.robot_move("dxe4")["played"] == "dxe4"
+    assert game.dropped == 1 and game.state()["moves_san"] == "1. e4 d5 2. a3 dxe4"
+    assert game.human_move("b2b4")["played"] == "b4"  # and the game goes on
+
+
+def test_a_pass_is_no_move_and_a_repetition_does_not_end_the_game_by_itself(table):
+    backend, robot, game = table
+    game.new_game("black")  # the robot has White and the first move
+    for text in ("--", "0000", "Z0"):
+        with pytest.raises(ChessError, match="not a legal move"):
+            game.robot_move(text)
+    assert game.state()["moves_san"] == ""
+    for san in ("Nf3", "Nf6", "Ng1", "Ng8", "Nf3", "Nf6", "Ng1"):  # the position after Ng8 could come a third time now
+        game.board.push_san(san)
+    state = game.state()
+    assert state["active"] and not state["result"] and state["humans_turn"]
+    with pytest.raises(ChessError, match="not a legal move"):
+        game.human_move("0000")
+
+
+def test_piece_heights_given_in_part_are_added_to_the_usual_ones():
+    usual, mine = ChessSetup(), ChessSetup(heights={"P": 0.020})
+    assert mine.height(chess.PAWN) == 0.020 and mine.height(chess.KNIGHT) == usual.height(chess.KNIGHT)
+    assert mine.tallest == usual.tallest

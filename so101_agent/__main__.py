@@ -12,14 +12,17 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command")
     run = sub.add_parser("run", help="start the app (default)")
     for p in (parser, run):
-        p.add_argument("--config", type=Path, default=None, help="path to config.toml (default: ./config.toml)")
+        # the options may stand before or after "run": after it they have no default of their own, which would
+        # otherwise overwrite what was given before it
+        unset = None if p is parser else argparse.SUPPRESS
+        p.add_argument("--config", type=Path, default=unset, help="path to config.toml (default: ./config.toml)")
         mode = p.add_mutually_exclusive_group()
-        mode.add_argument("--sim", action="store_const", const="sim", dest="mode", help="start in the simulation (the switch in the app changes over later)")
-        mode.add_argument("--real", action="store_const", const="real", dest="mode", help="start on the real arm")
-        p.add_argument("--port", dest="serial_port", default=None, help="serial port of the arm, e.g. /dev/tty.wchusbserial...")
-        p.add_argument("--http-port", type=int, default=None, help="port of the web interface (default 8101)")
-        p.add_argument("--scene", default=None, help="simulation scene")
-        p.add_argument("-v", "--verbose", action="store_true")
+        mode.add_argument("--sim", action="store_const", const="sim", dest="mode", default=unset, help="start in the simulation (the switch in the app changes over later)")
+        mode.add_argument("--real", action="store_const", const="real", dest="mode", default=unset, help="start on the real arm")
+        p.add_argument("--port", dest="serial_port", default=unset, help="serial port of the arm, e.g. /dev/tty.wchusbserial...")
+        p.add_argument("--http-port", type=int, default=unset, help="port of the web interface (default 8101)")
+        p.add_argument("--scene", default=unset, help="simulation scene")
+        p.add_argument("-v", "--verbose", action="store_true", default=False if p is parser else argparse.SUPPRESS)
     cams = sub.add_parser("cameras", help="list the connected cameras and save a test image of each")
     cams.add_argument("--out", type=Path, default=Path("data/camera_test"))
     args = parser.parse_args()

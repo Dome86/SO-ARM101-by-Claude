@@ -48,8 +48,8 @@ class RobotAPI:
 class CameraAPI:
     """Camera images (BGR numpy arrays, like cv2) and the pixel <-> table mapping of calibrated cameras."""
 
-    def __init__(self, backend: Backend, calibration: CameraCalibration):
-        self._b, self._cal = backend, calibration
+    def __init__(self, backend: Backend, calibration: CameraCalibration, table_z: float = 0.0):
+        self._b, self._cal, self._table_z = backend, calibration, table_z
         self.find_color = find_color
 
     @property
@@ -102,13 +102,20 @@ class CameraAPI:
         return self._cal.draw_grid(name, self.capture(name) if image is None else image)
 
     # calibration of a fixed camera from point pairs
-    def calibration_add_point(self, name: str, u: float, v: float, x: float, y: float) -> int:
-        """Record that pixel (u, v) of camera `name` shows the table point (x, y). Returns the number of points."""
-        return self._cal.add_point(name, u, v, x, y)
+    def calibration_add_point(self, name: str, u: float, v: float, x: float, y: float, z: float | None = None) -> int:
+        """Record that pixel (u, v) of camera `name` shows the point (x, y, z) of the robot frame; without z, a point on the table.
+
+        For the tip of the fixed jaw pass robot.state()["tip"] (it is not the TCP). Returns the number of points.
+        """
+        return self._cal.add_point(name, u, v, x, y, z)
 
     def calibration_solve(self, name: str) -> dict:
-        """Fit and save the pixel <-> table mapping from the recorded points (>= 4, spread out)."""
-        return self._cal.solve(name)
+        """Fit and save the calibration from the recorded points, and say how good it is.
+
+        At least 8 points at two clearly different heights give an exact calibration for any camera. Points at one
+        height only (>= 4, spread out) are exact only if they lie on the table or the camera looks straight down.
+        """
+        return self._cal.solve(name, self._table_z)
 
     def calibration_clear(self, name: str) -> None:
         self._cal.clear(name)

@@ -18,9 +18,10 @@ down badly, which is then put down once more.
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import chess
 import numpy as np
@@ -28,6 +29,7 @@ import numpy as np
 from .kinematics import KinematicsError, width_to_percent
 from .robot import Robot, RobotError, Stopped
 
+log = logging.getLogger(__name__)
 PIECE_LETTERS = {chess.PAWN: "P", chess.KNIGHT: "N", chess.BISHOP: "B", chess.ROOK: "R", chess.QUEEN: "Q", chess.KING: "K"}
 
 
@@ -37,7 +39,10 @@ class ChessError(Exception):
 
 @dataclass
 class ChessSetup:
-    """Where the board is and what the pieces look like. Lengths in metres, robot frame."""
+    """Where the board is and what the pieces look like. Lengths in metres, robot frame.
+
+    surface_z is the height of the playing surface above the table (the thickness of the board).
+    """
 
     square: float = 0.030
     x0: float = 0.125  # edge of the board nearest to the robot
@@ -51,6 +56,10 @@ class ChessSetup:
     bin: tuple = (0.20, -0.215)  # centre of the box into which the robot drops captured pieces
     bin_size: float = 0.10
     camera: str = "top"
+
+    def __post_init__(self) -> None:
+        # heights given for some pieces only (in config.toml) are added to the usual ones, they do not replace them
+        self.heights = {**ChessSetup.__dataclass_fields__["heights"].default_factory(), **dict(self.heights)}
 
     def height(self, piece_type: int) -> float:
         return float(self.heights[PIECE_LETTERS[piece_type]])
@@ -133,11 +142,16 @@ class BoardReader:
         self.blob_height: dict[str, float] = {}
 
     def _pixel(self, x: float, y: float, z: float) -> tuple[float, float]:
-        cam = self.cal.data.get(self.camera, {}).get("camera_position")
+        cam, table_z = self._camera()
         if cam is not None and cam[2] > z:  # a point above the table appears where its line of sight meets the table
-            k = cam[2] / (cam[2] - z)
+            k = (cam[2] - table_z) / (cam[2] - z)
             x, y = cam[0] + (x - cam[0]) * k, cam[1] + (y - cam[1]) * k
         return self.cal.table_to_pixel(self.camera, x, y)
+
+    def _camera(self) -> tuple[list | None, float]:
+        """Position of the camera, if the calibration knows it, and the height of the table plane its mapping is for."""
+        entry = self.cal.data.get(self.camera, {})
+        return entry.get("camera_position"), float(entry.get("table_z", 0.0))
 
     def _features(self, image: np.ndarray, robot_color: bool) -> dict[int, tuple[float, float]]:
         """{square: (unevenness, brightness of the darker quarter)}."""
@@ -276,17 +290,21 @@ class BoardReader:
             return None
         u, v = best[1] + (u0, v0)
         tx, ty = self.cal.pixel_to_table(self.camera, float(u), float(v))
-        cam = self.cal.data.get(self.camera, {}).get("camera_position")
+        cam, table_z = self._camera()
         if cam is not None and cam[2] > mid:  # back from the table plane to the height of the blob's centre
-            k = (cam[2] - mid) / cam[2]
+            k = (cam[2] - mid) / (cam[2] - table_z)
             tx, ty = cam[0] + (tx - cam[0]) * k, cam[1] + (ty - cam[1]) * k
         return float(tx), float(ty)
 
 
+    def forget(self) -> None:
+        """Drop what was learned from an earlier game: this one is played without the camera."""
+        self.thresholds, self.colors, self.blob_height = None, None, {}
+
     def read(self, image: np.ndarray, robot_color: bool) -> dict[int, str | None]:
         """{square: 'w' | 'b' | None}."""
         if self.thresholds is None:
-            raise ChessError("The board camera has not seen the starting position yet (start a new game first).")
+            raise ChessError("The board camera is not used in this game (it could not read the starting position).")
         t = self.thresholds
         return {sq: (None if rough < t["occupied"] else ("w" if dark > t["white"] else "b")) for sq, (rough, dark) in self._features(image, robot_color).items()}
 
@@ -305,7 +323,10 @@ class ChessGame:
     """One game between the human and the robot, including the pieces on the table."""
 
     def __init__(self, robot: Robot, setup: ChessSetup | None = None, calibration=None, sim_backend=None):
-        self.robot, self.setup, self.sim = robot, setup or ChessSetup(), sim_backend
+        setup = setup or ChessSetup()
+        # from here on surface_z is a height in the robot's frame: the table need not be at z = 0
+        self.table_z = float(robot.limits.table_z)
+        self.robot, self.setup, self.sim = robot, replace(setup, surface_z=setup.surface_z + self.table_z), sim_backend
         self.reader = BoardReader(self.setup, calibration, self.setup.camera) if calibration is not None else None
         self.lock = threading.RLock()
         self.board = chess.Board()
@@ -319,6 +340,9 @@ class ChessGame:
         self.human_taken = 0
         self.note = ""  # last thing worth telling the user (e.g. "please put a queen on e1")
         self.vision_ok: bool | None = None
+        self._state: dict | None = None  # what state() last returned
+        self._begun: tuple | None = None  # (position, move) of a robot move that failed half-way ...
+        self._steps_done: list[tuple] = []  # ... and the steps of it that were completed
 
     # ------------------------------------------------------------ setup
     @property
@@ -341,17 +365,30 @@ class ChessGame:
             self.last_yaw = {}
             self.dropped = self.human_taken = 0
             self.note = ""
+            self._begun, self._steps_done = None, []
+            self.active = False  # while the arm folds away and the camera takes its first look
             if self.sim is not None:
                 self._sim_setup()
-            self.active = True
             self._park()
             self.vision_ok = None
             if self.reader is not None and self.reader.cal.has(self.setup.camera):
                 import time
 
                 time.sleep(0.4)
-                self.reader.learn(self.robot.backend.capture(self.setup.camera), self.robot_color)
-                self.vision_ok = True
+                try:
+                    self.reader.learn(self.robot.backend.capture(self.setup.camera), self.robot_color)
+                    self.vision_ok = True
+                except Exception as e:  # noqa: BLE001 - also a camera that delivers no picture
+                    # The game is played all the same, without the camera: moves are entered by clicking and the
+                    # arm aims at the middle of the squares. (A camera that looks at the board at a flat angle
+                    # cannot tell the squares apart: the pieces cover each other.)
+                    log.warning("chess: the board camera is not used: %s", e)
+                    self.reader.forget()
+                    self.note = (
+                        f"The board camera is not used in this game: {e} Enter your moves by clicking them here; "
+                        "the arm aims at the middle of the squares. If the pieces are not set up yet, set them up and start again."
+                    )
+            self.active = True
             return self.state()
 
     def _sim_setup(self) -> None:
@@ -367,30 +404,46 @@ class ChessGame:
 
     # ------------------------------------------------------------ state
     def state(self) -> dict:
-        with self.lock:
-            b = self.board
-            outcome = b.outcome(claim_draw=True)
-            result = None
-            if outcome is not None:
-                who = {True: "White wins", False: "Black wins", None: "Draw"}[outcome.winner]
-                result = f"{who} ({outcome.termination.name.lower().replace('_', ' ')})"
-            return {
-                "active": self.active,
-                "fen": b.fen(),
-                "turn": "white" if b.turn else "black",
-                "robot_plays": "white" if self.robot_color else "black",
-                "robots_turn": self.active and outcome is None and b.turn == self.robot_color,
-                "humans_turn": self.active and outcome is None and b.turn != self.robot_color,
-                "move_number": b.fullmove_number,
-                "in_check": b.is_check(),
-                "result": result,
-                "last_move": b.peek().uci() if b.move_stack else None,
-                "moves_san": chess.Board().variation_san(b.move_stack) if b.move_stack else "",
-                "legal_moves": sorted(m.uci() for m in b.legal_moves),
-                "pieces": {chess.square_name(sq): p.symbol() for sq, p in b.piece_map().items()},
-                "note": self.note,
-                "vision": self.vision_ok,
-            }
+        """The game as the app shows it. Never waits for a robot move to finish.
+
+        A robot move holds the lock for as long as the arm is busy with the pieces, and the app asks for the
+        state several times a second: meanwhile it gets the last state, which is still the true one.
+        """
+        if not self.lock.acquire(timeout=0.05):
+            if self._state is not None:
+                return dict(self._state)
+            self.lock.acquire()
+        try:
+            self._state = self._read_state()
+            return dict(self._state)
+        finally:
+            self.lock.release()
+
+    def _read_state(self) -> dict:
+        b = self.board
+        # a draw that could be claimed (threefold repetition, fifty moves) does not end the game by itself
+        outcome = b.outcome(claim_draw=False)
+        result = None
+        if outcome is not None:
+            who = {True: "White wins", False: "Black wins", None: "Draw"}[outcome.winner]
+            result = f"{who} ({outcome.termination.name.lower().replace('_', ' ')})"
+        return {
+            "active": self.active,
+            "fen": b.fen(),
+            "turn": "white" if b.turn else "black",
+            "robot_plays": "white" if self.robot_color else "black",
+            "robots_turn": self.active and outcome is None and b.turn == self.robot_color,
+            "humans_turn": self.active and outcome is None and b.turn != self.robot_color,
+            "move_number": b.fullmove_number,
+            "in_check": b.is_check(),
+            "result": result,
+            "last_move": b.peek().uci() if b.move_stack else None,
+            "moves_san": chess.Board().variation_san(b.move_stack) if b.move_stack else "",
+            "legal_moves": sorted(m.uci() for m in b.legal_moves),
+            "pieces": {chess.square_name(sq): p.symbol() for sq, p in b.piece_map().items()},
+            "note": self.note,
+            "vision": self.vision_ok,
+        }
 
     def describe(self) -> str:
         """Text for the agent: position, whose turn, legal moves."""
@@ -418,7 +471,7 @@ class ChessGame:
             if not self.active:
                 raise ChessError("No game is running. The operator starts one in the app.")
             b = self.board
-            if b.is_game_over(claim_draw=True):
+            if b.is_game_over():
                 raise ChessError("The game is over.")
             if b.turn != self.robot_color:
                 raise ChessError("It is the human's turn, not yours.")
@@ -426,12 +479,15 @@ class ChessGame:
             san = b.san(move)
             self._play_physically(move)
             b.push(move)
+            self._begun, self._steps_done = None, []
             self.note = ""
             if move.promotion:
                 self._after_promotion(move)
+            self.state()  # the app shows the new position now, not only when the arm has folded away
             out = {"played": san, "uci": move.uci()}
             self._park()
-            self._straighten(move.to_square)
+            if not (move.promotion and self.sim is None):  # on the real board the pawn is still to be swapped by hand
+                self._straighten(move.to_square)
             problems = self.compare_with_camera()
             if problems:
                 out["camera_check"] = "MISMATCH after your move - " + "; ".join(problems[:8])
@@ -451,32 +507,66 @@ class ChessGame:
         except ValueError:
             pass
         try:
-            return self.board.parse_san(text)
+            move = self.board.parse_san(text)
         except ValueError:
+            move = None
+        if not move or move not in self.board.legal_moves:  # "--" parses as a move that passes the turn
             legal = " ".join(self.board.san(m) for m in self.board.legal_moves)
-            raise ChessError(f"{text!r} is not a legal move in this position. Legal moves: {legal}") from None
+            raise ChessError(f"{text!r} is not a legal move in this position. Legal moves: {legal}")
+        return move
 
     def _play_physically(self, move: chess.Move) -> None:
         b = self.board
         if not self.robot.backend.torque_on:
             raise ChessError("The motors are off. The operator has to switch them on in the app first.")
+        steps: list[tuple] = []  # what the arm has to do, in order
+        if b.is_capture(move):
+            victim = move.to_square
+            if b.is_en_passant(move):
+                victim = chess.square(chess.square_file(move.to_square), chess.square_rank(move.from_square))
+            steps.append(("capture", victim))
+        steps.append(("move", move.from_square, move.to_square))
+        if b.is_castling(move):
+            rank = chess.square_rank(move.from_square)
+            kingside = chess.square_file(move.to_square) > chess.square_file(move.from_square)
+            steps.append(("move", chess.square(7 if kingside else 0, rank), chess.square(5 if kingside else 3, rank)))
+        # A move that failed after its first step (the captured piece is in the box already, the king has castled
+        # but the rook has not) is taken up where it stopped. No other move fits the board any more.
+        key = (b.fen(), move.uci())
+        if self._steps_done and self._begun != key:
+            raise ChessError(
+                f"The move {self._begun[1]} was begun and not finished ({self._told(self._steps_done)}). "
+                f"Play {self._begun[1]} again to finish it; what is done already is not repeated."
+            )
+        self._begun = key
         try:
             self._look()
-            if b.is_capture(move):
-                victim = move.to_square
-                if b.is_en_passant(move):
-                    victim = chess.square(chess.square_file(move.to_square), chess.square_rank(move.from_square))
-                self._to_bin(victim)
-            self._transfer(move.from_square, move.to_square)
-            if b.is_castling(move):
-                rank = chess.square_rank(move.from_square)
-                kingside = chess.square_file(move.to_square) > chess.square_file(move.from_square)
-                self._transfer(chess.square(7 if kingside else 0, rank), chess.square(5 if kingside else 3, rank))
+            for step in steps:
+                if step in self._steps_done:
+                    continue
+                if step[0] == "capture":
+                    try:
+                        self._to_bin(step[1])
+                    finally:
+                        if step[1] not in self.heights:  # the piece has left the board, even if the arm was stopped afterwards
+                            self._steps_done.append(step)
+                else:
+                    self._transfer(step[1], step[2])
+                    self._steps_done.append(step)
         except RobotError as e:
+            done = f" Already done: {self._told(self._steps_done)}; that part is not repeated when you play {move.uci()} again." if self._steps_done else ""
+            held = " The gripper is still holding something: put it back where it belongs first." if self.robot.holding else ""
             raise ChessError(
-                f"The move could not be completed physically: {e} The game state was NOT advanced. Look at the board with the "
-                "camera, put the pieces right with the normal tools if needed, then try again."
+                f"The move could not be completed physically: {e} The game state was NOT advanced.{done}{held} Look at the board "
+                "with the camera, put the pieces right with the normal tools if needed, then try again."
             ) from None
+
+    @staticmethod
+    def _told(steps: list[tuple]) -> str:
+        return ", ".join(
+            f"the piece on {chess.square_name(s[1])} was put into the box" if s[0] == "capture" else f"{chess.square_name(s[1])} went to {chess.square_name(s[2])}"
+            for s in steps
+        )
 
     # ------------------------------------------------------------ where the pieces really stand
     TRUST = 0.0025  # the camera is good to about 2 mm: smaller deviations from the middle of a square are ignored
@@ -491,7 +581,10 @@ class ChessGame:
         import time
 
         time.sleep(0.25)
-        self._image = self.robot.backend.capture(self.setup.camera)
+        try:
+            self._image = self.robot.backend.capture(self.setup.camera)
+        except Exception as e:  # noqa: BLE001 - no picture: the move is played without looking
+            log.warning("chess: no picture from camera %r: %s", self.setup.camera, e)
 
     def _where(self, square: int) -> tuple[float, float]:
         """Position of the piece on a square: seen by the camera if possible, else the middle of the square."""
@@ -565,8 +658,13 @@ class ChessGame:
         tallest = max(self.heights.values(), default=self.setup.tallest)
         return self.setup.surface_z + tallest + 0.012 + (h - self.setup.grip_depth)
 
+    def _height(self, square: int) -> float:
+        if square not in self.heights:
+            raise RobotError(f"No piece is known to stand on {chess.square_name(square)}.")
+        return self.heights[square]
+
     def _pick(self, square: int, pitch: float = 90.0) -> tuple[float, float]:
-        s, h = self.setup, self.heights[square]
+        s, h = self.setup, self._height(square)
         x, y = self._where(square)
         zg = s.surface_z + h - s.grip_depth
         yaw, p = self._grasp(x, y, zg, self._neighbours(square), pitch, self.last_yaw.get(square))
@@ -601,7 +699,7 @@ class ChessGame:
     def _transfer(self, src: int, dst: int) -> None:
         s = self.setup
         dx, dy = self.xy(dst)
-        h = self.heights[src]
+        h = self._height(src)
         zg = s.surface_z + h - s.grip_depth
         # a piece stands upright only if it is put down at the pitch at which it was taken: agree on one pitch
         sx, sy = self.xy(src)
@@ -609,10 +707,14 @@ class ChessGame:
         p_dst = self._grasp(dx, dy, zg, self._neighbours(dst, {src}))[1]
         h, p = self._pick(src, min(p_src, p_dst))
         del self.heights[src]
-        yaw, p_place = self._grasp(dx, dy, zg, self._neighbours(dst), p)
-        carry = self._carry_height(h)
-        self._go_above(dx, dy, carry)
-        self.robot.place(dx, dy, zg + 0.001, lift=carry - zg, release=width_to_percent(s.piece_diameter + 2 * s.clearance), yaw=yaw, pitch=p_place)
+        try:
+            yaw, p_place = self._grasp(dx, dy, zg, self._neighbours(dst), p)
+            carry = self._carry_height(h)
+            self._go_above(dx, dy, carry)
+            self.robot.place(dx, dy, zg + 0.001, lift=carry - zg, release=width_to_percent(s.piece_diameter + 2 * s.clearance), yaw=yaw, pitch=p_place)
+        except RobotError:
+            self.heights[src] = h  # the piece did not arrive: for the game it still belongs to the square it came from
+            raise
         self.heights[dst] = h
         self.last_yaw[dst] = self.last_yaw.pop(src)
         if self.sim is not None and src != dst:
@@ -622,16 +724,23 @@ class ChessGame:
         s = self.setup
         h, _ = self._pick(square)
         del self.heights[square]
-        self.last_yaw.pop(square, None)
         i = self.dropped % 16
         step = s.bin_size / 4.6
         bx, by = s.bin[0] + (i % 4 - 1.5) * step, s.bin[1] + (i // 4 - 1.5) * step
-        z = 0.045 + (h - s.grip_depth)  # above the rim of the box
-        self._go_above(bx, by, max(z, self._carry_height(h)))
-        self.robot.place(bx, by, 0.012 + (h - s.grip_depth), lift=0.045, release=width_to_percent(s.piece_diameter + 0.02))
-        self.dropped += 1
-        if self.sim is not None:
-            self.bodies.pop(square, None)
+        z = self.table_z + 0.045 + (h - s.grip_depth)  # above the rim of the box
+        try:
+            self._go_above(bx, by, max(z, self._carry_height(h)))
+            self.robot.place(bx, by, self.table_z + 0.012 + (h - s.grip_depth), lift=0.045, release=width_to_percent(s.piece_diameter + 0.02))
+        except RobotError:
+            if self.robot.holding:  # still in the gripper: for the game it stands where it stood
+                self.heights[square] = h
+            raise  # (let go already, or lost on the way: it is off its square, which is what counts for this step)
+        finally:
+            if square not in self.heights:
+                self.last_yaw.pop(square, None)
+                self.dropped += 1
+                if self.sim is not None:
+                    self.bodies.pop(square, None)
 
     def _park(self) -> None:
         """Fold the arm away to the side so that the human and the camera see the whole board."""
@@ -672,7 +781,7 @@ class ChessGame:
             if not self.active:
                 raise ChessError("No game is running.")
             b = self.board
-            if b.is_game_over(claim_draw=True):
+            if b.is_game_over():
                 raise ChessError("The game is over.")
             if b.turn == self.robot_color:
                 raise ChessError("It is the robot's turn.")
@@ -732,7 +841,7 @@ class ChessGame:
                 self.sim.set_object_pose(self.bodies.pop(victim), SIM_HUMAN_BIN[0] + (i % 4 - 1.5) * step, SIM_HUMAN_BIN[1] + (i // 4 - 1.5) * step, 0.025 + 0.05 * (self.human_taken // 16))
             self.human_taken += 1
         for src, dst in [(move.from_square, move.to_square)] + ([rook] if rook else []):
-            self.heights[dst] = self.heights.pop(src)
+            self.heights[dst] = self.heights.pop(src, None) or self.setup.height(b.piece_type_at(src))
             self.last_yaw.pop(src, None)  # the hand puts the piece down afresh
             if self.sim is not None:
                 self.bodies[dst] = self.bodies.pop(src)
@@ -755,7 +864,11 @@ class ChessGame:
     def read_camera(self) -> dict[int, str | None]:
         if self.reader is None or not self.reader.cal.has(self.setup.camera):
             raise ChessError(f"Camera {self.setup.camera!r} is not calibrated, so the board cannot be read. Enter the move by hand instead.")
-        return self.reader.read(self.robot.backend.capture(self.setup.camera), self.robot_color)
+        try:
+            image = self.robot.backend.capture(self.setup.camera)
+        except Exception as e:  # noqa: BLE001 - e.g. the camera delivers no pictures
+            raise ChessError(f"Camera {self.setup.camera!r} gave no picture ({e}). Enter the move by hand instead.") from None
+        return self.reader.read(image, self.robot_color)
 
     def compare_with_camera(self) -> list[str] | None:
         """Differences between the game state and what the camera sees; None if the camera cannot be used."""

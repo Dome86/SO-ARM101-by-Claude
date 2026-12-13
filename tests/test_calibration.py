@@ -43,3 +43,64 @@ def test_points_in_one_plane_are_refused(tmp_path):
     cal = CameraCalibration(tmp_path / "cal.json")
     with pytest.raises(ValueError, match="one plane"):
         cal.solve_projection("top", np.c_[project_points(p, xyz), xyz].tolist())
+
+
+# ---------------------------------------------------------------------- calibration by clicking
+def clicks(cal, p, points) -> None:
+    for x, y, z in points:
+        cal.add_point("top", *project_points(p, np.array([[x, y, z]]))[0], x, y, z)
+
+
+SPOTS = [(0.14, -0.14), (0.14, 0.14), (0.27, -0.09), (0.27, 0.09), (0.20, 0.0), (0.22, -0.17), (0.22, 0.17), (0.29, 0.0)]
+
+
+def test_clicked_points_at_two_heights_give_an_exact_calibration(tmp_path):
+    p = oblique_camera()
+    cal = CameraCalibration(tmp_path / "cal.json")
+    clicks(cal, p, [(x, y, 0.066 if i % 2 else 0.018) for i, (x, y) in enumerate(SPOTS)])
+    report = cal.solve("top")
+    assert report["method"] == "projection" and report["max_error_mm"] < 0.5
+    u, v = project_points(p, np.array([[0.2, 0.05, 0.0]]))[0]
+    assert np.allclose(cal.pixel_to_table("top", u, v), (0.2, 0.05), atol=0.0005)  # a point on the table itself
+    assert len(cal.points("top")) == 8  # more can be added and the fit repeated
+
+
+def test_points_at_one_height_above_the_table_are_not_passed_off_as_exact(tmp_path):
+    p = oblique_camera()
+    cal = CameraCalibration(tmp_path / "cal.json")
+    cal.solve_projection("top", [[*project_points(p, np.array([q]))[0], *q] for q in [(x, y, z) for x, y in SPOTS for z in (0.0, 0.08)]])
+    assert "camera_position" in cal.data["top"]
+    cal.data["top"]["points"] = []
+    clicks(cal, p, [(x, y, 0.018) for x, y in SPOTS])
+    report = cal.solve("top")
+    assert report["method"] == "plane" and "18 mm above the table" in report["note"]
+    assert report["max_error_mm"] < 0.5  # the points agree with each other - which is all that figure can say
+    assert "camera_position" not in cal.data["top"]  # what an older calibration knew about the camera is not mixed in
+
+
+def test_points_that_cannot_carry_a_calibration_are_refused(tmp_path):
+    p = oblique_camera()
+    cal = CameraCalibration(tmp_path / "cal.json")
+    clicks(cal, p, [(0.2 + dx, dy, 0.018) for dx, dy in ((0, 0), (0.004, 0), (0, 0.004), (0.004, 0.004), (0.002, 0.001), (0.001, 0.003))])
+    with pytest.raises(ValueError, match="too close together"):  # the arm did not move in between
+        cal.solve("top")
+    assert not cal.has("top")
+
+
+def test_a_damaged_calibration_file_does_not_stop_the_app(tmp_path):
+    path = tmp_path / "cal.json"
+    path.write_text('{"top": {"H": [[1, 0')
+    cal = CameraCalibration(path)
+    assert not cal.has("top") and "calibrated again" in cal.problem
+    assert (tmp_path / "cal.json.unreadable").read_text().startswith('{"top"')  # kept for whoever wants to repair it
+    clicks(cal, oblique_camera(), [(x, y, 0.0) for x, y in SPOTS])
+    cal.solve("top")
+    assert CameraCalibration(path).has("top")
+
+
+def test_the_grid_is_drawn_up_to_the_horizon_of_a_flat_looking_camera():
+    cal = CameraCalibration()
+    # a mapping whose horizon runs through the grid: points at x = 0.45 are infinitely far away in the picture
+    cal.data["top"] = {"H": [[900.0, 0.0, 320.0], [0.0, 900.0, 240.0], [-1 / 0.45, 0.0, 1.0]]}
+    image = np.zeros((480, 640, 3), np.uint8)
+    assert cal.draw_grid("top", image).any()

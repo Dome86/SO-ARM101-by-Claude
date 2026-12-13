@@ -8,9 +8,11 @@ Every motion goes through `Robot._run_path`, which
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -19,6 +21,7 @@ from .backends.base import Backend
 from .kinematics import FIXED_JAW_OFFSET, MAX_GRASP_WIDTH, Kinematics, KinematicsError, gripper_to_percent, gripper_to_rad, width_to_percent
 from .model import JOINTS
 
+log = logging.getLogger(__name__)
 
 class RobotError(Exception):
     """A motion was refused or failed. The message is meant to be read by the agent."""
@@ -76,6 +79,8 @@ class Robot:
         self.limits = limits or Limits()
         self.kin = Kinematics(backend.joint_limits, table_z=self.limits.table_z)
         self.stop_event = threading.Event()
+        self._stops = 0  # how often STOP was pressed
+        self._local = threading.local()  # per calling thread: see command() and go_pose()
         self._motion = threading.Lock()
         self._target: np.ndarray | None = None
         self._trim = np.zeros(6)  # command = target + trim
@@ -93,6 +98,19 @@ class Robot:
         self.last_motion_end = time.monotonic()
         self.busy = False
         self._notice: str | None = None
+
+    @contextmanager
+    def command(self):
+        """One command of the agent (a tool call, a piece of its code), run by the calling thread.
+
+        A STOP ends it for good: code that is still running when STOP is released - because it was waiting, or
+        because it caught the error - cannot move the arm any more. What the operator starts afterwards can.
+        """
+        self._local.stops = self._stops
+        try:
+            yield
+        finally:
+            self._local.stops = None
 
     # ------------------------------------------------------------------ notices for the agent
     def notify(self, text: str) -> None:
@@ -221,26 +239,57 @@ class Robot:
         return any(float(np.max(np.abs(q[1:3] - self._pose(name)[1:3]))) < math.radians(12.0) for name in POSES_DEG)
 
     def motors_on(self) -> dict:
-        self.stop_event.clear()
-        self.last_motion_end = time.monotonic()  # the idle time counts from switching on, not from the last motion before
-        q = self.joints()
-        self._target = q.copy()
-        self._trim[:] = 0.0
-        self.backend.set_gripper_force(self._grip_force)
-        self.backend.write_joints(q)
-        self.backend.set_torque(True)
+        """Switch the motors on; the arm holds the pose it is in. A STOP that is active stays active."""
+        if not self._motion.acquire(blocking=False):
+            return self.state()  # a motion is running, so the motors are on: its target is not to be touched
+        try:
+            self.last_motion_end = time.monotonic()  # the idle time counts from switching on, not from the last motion before
+            q = self._measured()
+            self._target = q.copy()
+            self._trim[:] = 0.0
+            self._forget_grip(q)
+            self.backend.set_gripper_force(self._grip_force)
+            self.backend.write_joints(q)
+            self.backend.set_torque(True)
+        finally:
+            self._motion.release()
         return self.state()
 
+    def _measured(self) -> np.ndarray:
+        """The measured joint angles, fit to be a target: jaws pressed shut or opened by hand may stand just outside the model's range."""
+        q = self.joints()
+        q[5] = float(np.clip(q[5], self.kin.limits[5, 0], self.kin.limits[5, 1]))
+        return q
+
+    def _forget_grip(self, q: np.ndarray) -> None:
+        """With the motors off nothing is held, and whatever was planned with the object is void. The jaws stay where they are."""
+        self.holding = False
+        self._held_offset = None
+        self._grasp_plan = None
+        self._grip_goal = float(q[5])
+
     def motors_off(self, park: bool = True) -> dict:
-        """Switch the motors off. With park=True the arm first folds into the rest pose."""
-        if park and self.backend.torque_on and not self.stop_event.is_set():
+        """Switch the motors off. With park=True the arm first folds into the rest pose.
+
+        If it cannot (STOP is active, the way is blocked), the motors stay on and the reason is raised: an arm
+        that is switched off where it stands drops. park=False switches off at once, whatever the pose.
+        """
+        if park and self.backend.torque_on:
+            if self.stop_event.is_set():
+                raise RobotError("STOP is active, so the arm cannot be parked before the motors go off. Release STOP first, or switch off without parking.")
             try:
                 self.rest()
-                self._settle()
-            except RobotError:
-                pass
+                try:
+                    self._settle()
+                except Stopped:
+                    raise
+                except RobotError:
+                    pass  # folded is good enough
+            except RobotError as e:
+                raise RobotError(f"The arm could not be parked, so the motors are still on. {e}") from None
         self.backend.set_torque(False)
         self._target = None
+        self._forget_grip(self.joints())
         return self.state()
 
     def _settle(self) -> None:
@@ -260,21 +309,31 @@ class Robot:
 
     def stop(self) -> None:
         """Abort the running motion and refuse new ones until `clear_stop()`. The arm holds its position."""
+        again = self.stop_event.is_set()
         self.stop_event.set()
+        self._stops += 1
         if self._target is not None:
             # the jaws keep their command, but from now on they do not close further on their own (see _grip_step),
             # not even after the stop is released: whatever made the operator press STOP may be between them
             self._grip_goal = max(self._grip_goal, float(self._target[5]))
-        if self.backend.torque_on and not self.busy:
-            self._hold()
+        # An arm at rest is told to stay where it really is, which also takes back whatever it was still pressing
+        # with. Once only: it gives a little under its own weight each time, and STOP may be pressed repeatedly.
+        if self.backend.torque_on and not self.busy and not again:
+            try:
+                self._hold()
+            except Exception:  # noqa: BLE001 - e.g. the arm does not answer: STOP is set all the same
+                log.exception("STOP: could not tell the arm to hold its position")
 
     def clear_stop(self) -> None:
         self.stop_event.clear()
 
     def _hold(self) -> None:
-        q = self.joints()
+        q = self._measured()
         if self._target is not None:
-            q[5] = self._target[5]  # keep squeezing a held object
+            # Keep squeezing a held object - but jaws that were stopped on their way to "closed" must not go on
+            # pressing with all they have: they get the command a held object gets, a little beyond where they are.
+            q[5] = max(float(self._target[5]), float(q[5]) - self.SQUEEZE)
+            self._grip_goal = max(self._grip_goal, float(q[5]))
         self._target = q
         self._trim[:] = 0.0
         self.backend.write_joints(q)
@@ -288,7 +347,9 @@ class Robot:
             if name not in JOINTS[:5]:
                 raise RobotError(f"unknown joint {name!r}; joints are {', '.join(JOINTS[:5])} (use gripper() for the gripper)")
             goal[JOINTS.index(name)] = math.radians(float(deg))
-        self._run_path([goal], speed)
+        if not np.all(np.isfinite(goal)):
+            raise RobotError("Joint angles must be numbers.")
+        self._run_path([goal], speed, workspace=True)
         return self.state()
 
     def move_to(self, x: float, y: float, z: float, pitch: float | None = None, roll: float | None = None, speed: float = 1.0, linear: bool = False) -> dict:
@@ -311,20 +372,24 @@ class Robot:
                 path = [np.r_[q, cur[5]]]
         except KinematicsError as e:
             raise RobotError(str(e)) from None
-        self._run_path(path, speed)
+        self._run_path(path, speed, workspace=True)
         return self.state()
 
     def move_rel(self, dx: float = 0.0, dy: float = 0.0, dz: float = 0.0, speed: float = 1.0) -> dict:
         """Move the TCP on a straight line by (dx, dy, dz) metres. Keeps roll, and the pitch where possible."""
-        pose = self.kin.fk(self._current_target())
-        target = (pose.x + dx, pose.y + dy, pose.z + dz)
+        cur = self._current_target()
+        pose = self.kin.fk(cur)
+        target = np.array([pose.x + dx, pose.y + dy, pose.z + dz], dtype=float)
+        self._check_target(*target)
         try:
-            return self.move_to(*target, pitch=pose.pitch, roll=pose.roll, speed=speed, linear=True)
-        except RobotError as e:
-            if "Motion refused" in str(e) or isinstance(e, Stopped):
-                raise
-            # the pitch cannot be kept all the way (e.g. lifting high): let it change gradually
-            return self.move_to(*target, pitch=None, roll=pose.roll, speed=speed, linear=True)
+            try:
+                path = self._linear_path(cur, target, pose.pitch, pose.roll)
+            except KinematicsError:  # the pitch cannot be kept all the way (e.g. lifting high): let it change gradually
+                path = self._linear_path(cur, target, None, pose.roll)
+        except KinematicsError as e:
+            raise RobotError(str(e)) from None
+        self._run_path(path, speed, workspace=True)
+        return self.state()
 
     def _pose(self, name: str) -> np.ndarray:
         deg = list(POSES_DEG[name])
@@ -335,12 +400,17 @@ class Robot:
     def go_pose(self, name: str, speed: float = 1.0) -> dict:
         if name not in POSES_DEG:
             raise RobotError(f"unknown pose {name!r}; available: {', '.join(POSES_DEG)}")
-        cur = self._current_target()
-        goal = np.r_[self._pose(name), cur[5]]
-        lo, hi = self.kin.limits[:5, 0] + 0.03, self.kin.limits[:5, 1] - 0.03
-        goal[:5] = np.clip(goal[:5], lo, hi)
-        path = [*self._leave_low_pose(cur, goal), goal]
-        self._run_path(path, speed)
+        # folding the arm away is what overheated motors need: these two poses are not refused for the heat
+        self._local.hot_ok = name in ("home", "rest")
+        try:
+            cur = self._current_target()
+            goal = np.r_[self._pose(name), cur[5]]
+            lo, hi = self.kin.limits[:5, 0] + 0.03, self.kin.limits[:5, 1] - 0.03
+            goal[:5] = np.clip(goal[:5], lo, hi)
+            path = [*self._leave_low_pose(cur, goal), goal]
+            self._run_path(path, speed)
+        finally:
+            self._local.hot_ok = False
         return self.state()
 
     def _leave_low_pose(self, cur: np.ndarray, goal: np.ndarray) -> list[np.ndarray]:
@@ -398,12 +468,15 @@ class Robot:
         self._require_ready()
         if width is not None:
             percent = width_to_percent(width)
+        if not math.isfinite(percent) or (force is not None and not math.isfinite(force)):
+            raise RobotError("The gripper opening and the force must be numbers.")
         percent = float(min(100.0, max(0.0, percent)))
-        if force is not None:
-            self._grip_force = float(min(self.limits.max_grip_force, max(0.05, force)))
+        # a force given for one grasp does not stay for the next
+        self._grip_force = float(min(self.limits.max_grip_force, max(0.05, self.limits.default_grip_force if force is None else force)))
         with self._motion:
             self.busy = True
             try:
+                self.holding = False  # until this command has shown otherwise (also if it is cut short)
                 self.backend.set_gripper_force(self._grip_force)
                 cur = self._current_target()
                 start, goal = cur[5], gripper_to_rad(percent)
@@ -427,8 +500,9 @@ class Robot:
                     elif time.monotonic() - still_since > 0.25:
                         break
                 reached = self.joints()[5]
-                closing = goal < start
-                blocked = closing and gripper_to_percent(reached) - percent > 4.0
+                # stopped short of the commanded opening = something is between the jaws; this also holds when the
+                # command opens them a little and the object still keeps them further apart
+                blocked = gripper_to_percent(reached) - percent > 4.0
                 self.holding = bool(blocked)
                 self._grip_goal = goal
                 if blocked:
@@ -531,26 +605,35 @@ class Robot:
         self._grasp_plan = None
         if width > MAX_GRASP_WIDTH:
             raise RobotError(f"The gripper can only grasp objects up to {MAX_GRASP_WIDTH * 1000:.0f} mm wide (requested {width * 1000:.0f} mm).")
-        if yaw is not None:
-            roll = self.roll_for_yaw(x, y, z, yaw, pitch)
         opening = width + OPEN_EXTRA if clearance is None else width + 2 * clearance
         side = JAW_CLEARANCE if clearance is None else clearance
-        self.gripper(width_to_percent(min(MAX_GRASP_WIDTH, opening)))
+        # The fixed jaw is only 12 mm from the TCP: shift the hand so that it clears the object;
+        # the moving jaw then pushes the object against the fixed jaw.
+        if clearance is None:
+            shift = max(0.0, width / 2 - FIXED_JAW_OFFSET) + min(side, max(0.002, (MAX_GRASP_WIDTH - width) / 2))
+        else:  # exact: the fixed jaw passes `clearance` from the object's side (negative shift for thin objects)
+            shift = width / 2 - (FIXED_JAW_OFFSET if jaw_offset is None else jaw_offset) + side
         cur = self._current_target()
         try:
-            q, pitch = self.kin.ik_auto(x, y, z, roll, prefer=pitch, seed=cur)
-            # The fixed jaw is only 12 mm from the TCP: shift the hand so that it clears the object;
-            # the moving jaw then pushes the object against the fixed jaw.
-            axis = self.kin.jaw_axis(q)
-            if clearance is None:
-                shift = max(0.0, width / 2 - FIXED_JAW_OFFSET) + min(side, max(0.002, (MAX_GRASP_WIDTH - width) / 2))
-            else:  # exact: the fixed jaw passes `clearance` from the object's side (negative shift for thin objects)
-                shift = width / 2 - (FIXED_JAW_OFFSET if jaw_offset is None else jaw_offset) + side
-            gx, gy = x - shift * axis[0], y - shift * axis[1]
+            gx, gy = x, y
+            # The wrist roll for a jaw direction depends on where the hand is, and the hand is shifted along
+            # that direction: work it out at the shifted point (twice is enough, the shift is small).
+            lo, hi = (math.degrees(v) for v in self.kin.limits[4])
+            for i in range(4 if yaw is not None else 1):
+                if yaw is not None:
+                    r = self.roll_for_yaw(gx, gy, z, yaw, pitch)
+                    if i:  # the same grasp half a turn on would put the hand on the other side: stay with the first choice
+                        r = min((v for v in (r, r - 180.0, r + 180.0) if lo <= v <= hi), key=lambda v: abs(v - roll))
+                    roll = r
+                axis = self.kin.jaw_axis(self.kin.ik_auto(gx, gy, z, roll, prefer=pitch, seed=cur)[0])
+                gx, gy = x - shift * axis[0], y - shift * axis[1]
             pitch = self.kin.ik_auto(gx, gy, z, roll, prefer=pitch, seed=cur)[1]
             z_above, pitch_above = self._approach(gx, gy, z, lift, pitch, roll, cur)
         except KinematicsError as e:
             raise RobotError(str(e)) from None
+        self._check_target(gx, gy, z)
+        # only now, with a grasp that can be reached: opening the gripper lets go of whatever it holds
+        self.gripper(width_to_percent(min(MAX_GRASP_WIDTH, opening)))
         return {"x": gx, "y": gy, "z": z, "pitch": pitch, "roll": roll, "z_above": z_above, "pitch_above": pitch_above, "lift": lift, "width": width, "jaw_offset": jaw_offset}
 
     def _close_and_lift(self, g: dict, force: float | None, speed: float) -> dict:
@@ -621,12 +704,15 @@ class Robot:
     def _require_ready(self) -> None:
         if self.stop_event.is_set():
             raise Stopped("STOP is active. The operator must release it before the arm can move again.")
+        began = getattr(self._local, "stops", None)
+        if began is not None and began != self._stops:
+            raise Stopped("STOP was pressed while this command was running, so it cannot go on, although STOP has been released since. Wait for the operator.")
         if not self.backend.torque_on:
             raise RobotError("The motors are off. The operator has to switch them on in the app first.")
         temps = self.backend.read_health().get("temperature_c") or {}
         hot = {n: t for n, t in temps.items() if t is not None and t >= self.limits.max_temp_c}
-        if hot:
-            raise RobotError(f"Motor(s) too hot: {hot}. Let the arm cool down in the rest pose before moving on.")
+        if hot and not getattr(self._local, "hot_ok", False):
+            raise RobotError(f"Motor(s) too hot: {hot}. Let the arm cool down in the rest pose (go_pose 'rest' still works) before moving on.")
 
     def _check_stop(self) -> None:
         if self.stop_event.is_set():
@@ -636,7 +722,7 @@ class Robot:
     def _current_target(self) -> np.ndarray:
         self._require_ready()
         if self._target is None:
-            self._target = self.joints()
+            self._target = self._measured()
             self._trim[:] = 0.0
         return self._target.copy()
 
@@ -658,11 +744,20 @@ class Robot:
         before: np.ndarray | None = None
         pushed = False  # did the last nudge push harder on the joint that was furthest off?
         misses, err = 0, math.inf
+        fresh = not np.any(self._trim[:5])
         for _ in range(14):
             time.sleep(0.12)
             e = goal[:5] - self.joints()[:5]
             err = float(np.max(np.abs(e)))
             if err > stall:
+                if not fresh:
+                    # The correction kept from the previous pose may be what is wrong here (the load can act the
+                    # other way): take it back and look again before calling the arm blocked.
+                    fresh, before, misses = True, None, 0
+                    self._trim[:5] = 0.0
+                    accepted = self._trim.copy()
+                    self._send(goal)
+                    continue
                 break  # blocked: the caller reports it
             if before is not None:
                 j = int(np.argmax(np.abs(before)))
@@ -688,6 +783,8 @@ class Robot:
         return err
 
     def _check_target(self, x: float, y: float, z: float) -> None:
+        if not all(math.isfinite(float(v)) for v in (x, y, z)):
+            raise RobotError(f"Target x={x} y={y} z={z} is not a position.")
         lim = self.limits
         z_rel = z - lim.table_z
         if z_rel < lim.min_z:
@@ -718,9 +815,24 @@ class Robot:
             path.append(seed)
         return path
 
-    def _validate(self, start: np.ndarray, path: list[np.ndarray]) -> None:
+    def _outside(self, q: np.ndarray) -> str | None:
+        """Where the TCP is if it is outside the allowed area (5 mm of tolerance), else None. The table is not this check's business."""
+        lim, pose, slack = self.limits, self.kin.fk(q), 0.005
+        (x0, x1), (y0, y1) = lim.box["x"], lim.box["y"]
+        inside = (
+            x0 - slack <= pose.x <= x1 + slack
+            and y0 - slack <= pose.y <= y1 + slack
+            and math.hypot(pose.x, pose.y) <= lim.max_radius + slack
+            and pose.z - lim.table_z <= lim.max_z + slack
+        )
+        return None if inside else f"x={pose.x:.3f} y={pose.y:.3f} z={pose.z:.3f}"
+
+    def _validate(self, start: np.ndarray, path: list[np.ndarray], workspace: bool = False) -> None:
         margin = self.limits.floor_margin
         start_ok = self.kin.check(start, margin) is None
+        # The allowed area holds for the whole way, not only for where a motion ends: joints that turn sweep the
+        # gripper on an arc. An arm that is outside already (a folded pose can be) may always move back in.
+        watch = workspace and self._outside(start) is None
         # A start pose that the model does not allow is tolerated (the real rest pose lies a little
         # beyond the model's joint limits), but only for motions that lead out of it: until the
         # path is in the allowed range, the gripper must not come closer to the table.
@@ -730,6 +842,13 @@ class Robot:
             steps = max(1, int(np.max(np.abs(goal[:5] - prev[:5])) / math.radians(3.0)))
             for i in range(1, steps + 1):
                 q = prev + (goal - prev) * (i / steps)
+                if watch and (where := self._outside(q)):
+                    box = self.limits.box
+                    raise RobotError(
+                        f"Motion refused: {'it ends' if (i == steps and goal is path[-1]) else 'on the way the gripper would be'} at {where}, outside the "
+                        f"allowed area (x {box['x'][0]} to {box['x'][1]}, y {box['y'][0]} to {box['y'][1]}, within {self.limits.max_radius} m of the base, "
+                        f"z up to {self.limits.table_z + self.limits.max_z:.2f}). Go via an intermediate position."
+                    )
                 problem = self.kin.check(q, margin)
                 if problem and not start_ok and i < steps and self.kin.lowest_point(q) < floor:
                     raise RobotError(
@@ -743,7 +862,8 @@ class Robot:
                 start_ok = start_ok or problem is None
             prev = goal
 
-    def _run_path(self, path: list[np.ndarray], speed: float) -> None:
+    def _run_path(self, path: list[np.ndarray], speed: float, workspace: bool = False) -> None:
+        """Run a validated path. workspace: the TCP must also stay inside the allowed area (not asked of the folded poses)."""
         self._require_ready()
         speed = float(min(self.limits.max_speed_factor, max(0.05, speed)))
         vmax = math.radians(self.limits.max_speed_deg_s) * speed
@@ -752,7 +872,7 @@ class Robot:
             t_start = time.monotonic()
             try:
                 start = self._current_target()
-                self._validate(start, path)
+                self._validate(start, path, workspace)
                 # time-stamp the waypoints, then follow them with a smooth (cosine) time profile
                 knots, times = [start, *path], [0.0]
                 for a, b in zip(knots[:-1], knots[1:]):

@@ -95,7 +95,8 @@ How a move is made:
    with the list of legal ones.
 3. **The arm plays it.** Before it reaches for a piece, the camera finds where the piece really stands on its square
    (to about 2 mm), because neither people nor the arm put pieces exactly in the middle. Castling, en passant and captures
-   are handled; for a promotion the arm moves the pawn and the app asks you to swap it for the new piece.
+   are handled; for a promotion the arm moves the pawn and the app asks you to swap it for the new piece. (When you
+   promote by clicking, the app asks which piece; a promotion read by the camera is taken to be a queen.)
 4. **The camera checks** the board against the game. A piece that ended up more than 5 mm off the middle of its square is
    put down once more. If the board and the game still disagree, Claude is told and looks into it.
 
@@ -125,6 +126,9 @@ Limits you should know about:
   down again, which costs about 15 s.
 - The arm cannot see what a piece is, only that a square holds a white or a black piece. It relies on the game having
   started from the normal starting position and on every move being reported or recognised.
+- The camera has to look at the board from (nearly) straight above. Seen at an angle the pieces cover the squares
+  behind them; a camera that cannot tell the starting position apart is left out of the game, which is then played
+  with clicked moves and the arm aiming at the middle of the squares.
 - **Chess on the real arm has not been tried yet.** The same code runs there (`[chess]` in `config.toml`, see
   `config.example.toml`), but real pieces, friction and camera images will need tuning: above all the size of the pieces,
   the height at which they are held and the light on the board.
@@ -180,19 +184,20 @@ The first time, go through these steps in order and keep a hand on the power sup
 
 For Claude to convert pixels into table coordinates, every fixed camera needs a calibration. There are three ways:
 
-- **By clicking** (reliable, 2 minutes): in the “Camera calibration” section press “Calibrate …”. The arm moves to a series of
-  points just above the table, and each time you click on the gripper tip in the image. After 6–8 points press “Compute and save”.
+- **By clicking** (reliable, 3 minutes): in the “Camera calibration” section press “Calibrate …”. The arm moves the closed
+  gripper to a series of points, about 2 cm and about 10 cm above the table in turn, and each time you click on the gripper
+  tip in the image. After at least 8 points (better 12–16) press “Compute and save”.
 - **By Claude** (as in the video): give the task “Calibrate the camera top”. Claude moves to points, finds the
   gripper tip in the image by itself and checks the result. This takes longer and costs tokens.
-- **From points in space** (for a camera that looks at the table at an angle): send gripper-tip positions at several
-  heights as `[u, v, x, y, z]` (pixel and robot coordinates in metres) to `POST /api/calibration/<camera>/projection`.
-  The app fits the full camera projection instead of a flat table mapping, which also gives the position of the camera
-  for the parallax correction, and reports the error of each point predicted from the others. There is no button for
-  this yet, and finding the tip in the pictures is up to you; on the test arm a script drove the arm to 32 poses and
-  looked for the lowest dark point that is not in the background.
+- **From your own points**: send gripper-tip positions at several heights as `[u, v, x, y, z]` (pixel and robot
+  coordinates in metres) to `POST /api/calibration/<camera>/projection`. On the test arm a script drove the arm to 32
+  poses and looked for the lowest dark point that is not in the background.
 
-The first two ways assume the clicked tip lies in the table plane. With a camera straight above the table that is close
-enough; with a camera at an angle the height of the tip above the table shifts it noticeably, and the third way is better.
+With points at two heights the app fits the full camera projection, not a flat mapping of the table. That is exact for
+a camera that looks at the table at an angle, too, and gives the position of the camera for the parallax correction.
+The error it reports is that of each point predicted from the others. Points at one height only still give a
+calibration, with a note: the gripper tip cannot touch the table, and for a camera at an angle a mapping taken 2 cm
+above the table is off by about that much on it.
 
 The calibration is stored in `data/camera_calibration_real.json` and stays valid as long as neither the camera nor the arm is moved.
 
@@ -200,12 +205,17 @@ The calibration is stored in `data/camera_calibration_real.json` and stays valid
 
 A language model is controlling real motors. The app therefore limits what can happen:
 
-- **STOP** halts the arm and blocks every further motion until you release it.
+- **STOP** (the button, or Esc) halts the arm and blocks every further motion until you release it. Whatever Claude was
+  doing when you pressed it is over for good: code of Claude's that is still running cannot move the arm after the
+  release, and a task that was still connecting does not start.
 - Every motion is **checked before it starts**: joint limits (the model's and your calibration's), no part of the arm below the
-  table surface, target inside the allowed area. Refused motions are returned to Claude with the reason.
+  table surface, and the gripper inside the allowed area – at the target and on the way there. Refused motions are
+  returned to Claude with the reason.
 - **Limited speed** and smooth trajectories; motions the arm cannot follow (obstacle, overload) are aborted.
 - **No surprise at switch-on or switch-off:** connecting leaves the motors off, switching on holds the pose the arm is
-  in, and before the motors go off the arm lowers the gripper to just above the table so that it does not drop.
+  in, and before the motors go off – also when the app is ended – the arm lowers the gripper to just above the table
+  so that it does not drop. If it cannot (STOP is active, the way is blocked), the motors stay on and the app asks
+  whether to switch them off where the arm stands.
   Changing between simulation and real arm never moves anything: it is refused while Claude is working, while the
   arm is moving and while the real arm's motors are on.
 - **Sag correction:** the servos stop a little short of the commanded angle under load (up to 14 mm at the gripper of
@@ -213,10 +223,12 @@ A language model is controlling real motors. The app therefore limits what can h
   the nudge back when the joint does not respond, so it does not push against an obstacle.
 - **Gentle gripper:** limited grip force, and after closing it does not keep pressing against the object.
 - **Overheating protection:** if the arm stays stretched out for a long time while Claude is thinking, it folds itself back
-  automatically (`auto_park_s`); when the motors are too hot, motions are refused.
+  automatically (`auto_park_s`); when the motors are too hot, motions are refused – except folding the arm away.
 - Claude has **only the robot tools**: no shell and no file access through Claude Code. The `run_python` tool does, however,
   run Python code written by Claude inside the app's process (for image processing and sequences of steps). The app
-  therefore listens only on `127.0.0.1` and rejects requests from other websites. Do not expose it to the network.
+  can do whatever a Python program on your computer can do: it is a convenience for Claude, not a sandbox. The app
+  therefore listens only on `127.0.0.1` and rejects requests from other websites and from pages served by other
+  programs on your computer. Do not expose it to the network.
 - It uses your Claude Code login, but none of your Claude Code settings, skills or project notes ("auto memory"): the
   robot's conversation starts from the app's own instructions only.
 
@@ -254,6 +266,9 @@ What went wrong on the way, and what it taught:
 Not tried or known to be weak on the real arm:
 
 - Chess, objects other than the one above, and anything like a series of runs.
+- What a code review changed afterwards has run in the simulation and on stand-ins for the arm only: parking before
+  the motors go off and at exit, the calibration by clicking at two heights, the check of the allowed area along the
+  way, the jaw direction of a turned grasp, and the behaviour around STOP.
 - `approach`/`grasp` and `speed` on `pick`, `place` and `go_pose` came out of the first runs and have been used on the
   real arm in exactly one run. The grip that follows a yielding object has only been tested on a simulated gripper: in
   that run the strawberry was held firmly from the start.
@@ -304,9 +319,11 @@ python -m pytest
 
 The tests run without hardware and without Claude: kinematics, picking and placing in the simulation, STOP, blockage detection,
 camera conversion and calibration, the conversion of the real arm's servo values, the sag correction and the automatic
-parking on a simulated servo, the grip on rigid, yielding and lost objects on a simulated gripper, chess (moves, captures, castling, recognising the human's move with the camera),
-and the Configuration page and the change between simulation and real arm (with a stand-in for the arm).
-They take about four minutes.
+parking on a simulated servo, the grip on rigid, yielding and lost objects on a simulated gripper, what happens around
+STOP, switching the motors off, hot motors and the allowed area (on an ideal stand-in arm), chess (moves, captures,
+castling, moves that fail half-way, recognising the human's move with the camera), and the Configuration page, the
+change between simulation and real arm and the app's own safety checks (with a stand-in for the arm).
+They take about seven minutes.
 
 ## Licence of the robot models
 
