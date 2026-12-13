@@ -10,6 +10,7 @@
     --accent: #d97757; --ok: #4cc38a; --warn: #f0b34a; --danger: #e5484d; --mono: ui-monospace, "SF Mono", Menlo, monospace;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body { height: 100%; margin: 0; }
   body { background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; }
   button, select, textarea { font: inherit; color: inherit; }
@@ -35,24 +36,38 @@
   body.stopped header { background: #3a1a1c; }
 
   main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(380px, 46%) 1fr; }
-  .left { border-right: 1px solid var(--line); overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  /* The left column fills the window exactly: the cards keep their height, the cameras take what is left.
+     Only a very low window makes it scroll. */
+  .left { border-right: 1px solid var(--line); overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .left > .card { flex: none; }
   .right { display: flex; flex-direction: column; min-height: 0; }
 
-  .cams { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .cam { background: #000; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; position: relative; aspect-ratio: 4 / 3; }
-  .cam:first-child { grid-column: 1 / -1; }
-  .cam img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .camwrap { flex: 1 1 0; min-height: 150px; container-type: size; }
+  /* wide area: the main camera on the left, the others stacked beside it */
+  .cams { height: 100%; display: grid; gap: 8px; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); grid-template-rows: repeat(var(--others, 2), minmax(0, 1fr)); }
+  .cam { background: #0a0b0d; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; position: relative; min-width: 0; min-height: 0; }
+  .cam:first-child { grid-row: 1 / -1; }
+  .cams.solo { grid-template-columns: minmax(0, 1fr); }
+  /* tall area: the main camera on top, the others in a row below */
+  @container (max-aspect-ratio: 16 / 10) {
+    .cams:not(.solo) { grid-template-columns: repeat(var(--others, 2), minmax(0, 1fr)); grid-template-rows: minmax(0, 2.2fr) minmax(0, 1fr); }
+    .cams:not(.solo) .cam:first-child { grid-row: auto; grid-column: 1 / -1; }
+  }
+  .cam img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
   .cam .label { position: absolute; left: 8px; top: 8px; background: #000a; padding: 2px 8px; border-radius: 6px; font-size: 12px; }
   .cam .label small { color: var(--muted); }
 
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
   .card h2 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .9px; color: var(--muted); font-weight: 600; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .kv { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-  .kv div { background: var(--panel2); border-radius: 8px; padding: 6px 9px; }
-  .kv span { display: block; font-size: 11px; color: var(--muted); }
-  .kv b { font: 600 14px var(--mono); }
-  .joints { margin-top: 8px; font: 12px var(--mono); color: var(--muted); }
+  .kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(56px, 1fr)); gap: 6px; }
+  .card.slim { display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
+  .card.slim h2 { margin: 0; white-space: nowrap; }
+  .card.slim .row { flex: 1; min-width: 0; }
+  .kv div { background: var(--panel2); border-radius: 8px; padding: 5px 6px; min-width: 0; }
+  .kv span { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kv b { font: 600 12.5px var(--mono); white-space: nowrap; }
+  .joints { margin-top: 8px; font: 12px var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .warn { color: var(--warn); }
   label.chk { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; }
 
@@ -93,9 +108,9 @@
   #lightbox img { max-width: 90vw; max-height: 84vh; display: block; }
   #calimg { max-width: 100%; cursor: crosshair; border-radius: 8px; display: block; }
   ol.steps { margin: 6px 0 10px 18px; padding: 0; color: var(--muted); }
-  .chess { display: grid; grid-template-columns: minmax(200px, 264px) 1fr; gap: 14px; align-items: start; }
-  .board { display: grid; grid-template-columns: repeat(8, 1fr); grid-template-rows: repeat(8, 1fr); aspect-ratio: 1; border: 2px solid #3b2f25; border-radius: 4px; overflow: hidden; user-select: none; }
-  .board .sq { position: relative; min-height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; font-size: clamp(18px, 2.3vw, 27px); line-height: 1; cursor: default; }
+  .chess { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 14px; align-items: start; }
+  .board { width: clamp(140px, 24vh, 264px); display: grid; grid-template-columns: repeat(8, 1fr); grid-template-rows: repeat(8, 1fr); aspect-ratio: 1; border: 2px solid #3b2f25; border-radius: 4px; overflow: hidden; user-select: none; }
+  .board .sq { position: relative; min-height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; font-size: clamp(15px, 2.7vh, 27px); line-height: 1; cursor: default; }
   .board .sq.l { background: #c9c2a4; } .board .sq.d { background: #5d8a5b; }
   .board .sq.w { color: #fff; text-shadow: 0 0 2px #000, 0 1px 2px #000; } .board .sq.b { color: #15161a; text-shadow: 0 0 1px #fff8; }
   .board .sq.can { cursor: pointer; }
@@ -107,7 +122,13 @@
   .chess .side { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
   #chessstatus { font-weight: 600; }
   #chessmoves { font: 12px var(--mono); color: var(--muted); max-height: 86px; overflow-y: auto; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } .left { border-right: 0; } }
+  /* narrow window: one column, and the page scrolls */
+  @media (max-width: 900px) {
+    main { display: block; overflow-y: auto; }
+    .left { border-right: 0; border-bottom: 1px solid var(--line); overflow: visible; }
+    .camwrap { flex: none; height: 62vw; }
+    .right { height: 80vh; }
+  }
 </style>
 </head>
 <body>
@@ -122,7 +143,7 @@
 
 <main>
   <section class="left">
-    <div class="cams" id="cams"></div>
+    <div class="camwrap"><div class="cams" id="cams"></div></div>
 
     <div class="card">
       <h2>Arm</h2>
@@ -139,14 +160,14 @@
         <div><span>z (m)</span><b id="sz">–</b></div>
         <div><span>Pitch</span><b id="sp">–</b></div>
         <div><span>Gripper</span><b id="sg">–</b></div>
-        <div><span>Holding object</span><b id="sh">–</b></div>
+        <div title="Whether the gripper holds an object"><span>Holding</span><b id="sh">–</b></div>
         <div><span>Motors</span><b id="sm">–</b></div>
-        <div><span>Temperature</span><b id="st">–</b></div>
+        <div title="Temperature of the hottest motor"><span>Temp.</span><b id="st">–</b></div>
       </div>
       <div class="joints" id="joints"></div>
     </div>
 
-    <div class="card" id="simcard" hidden>
+    <div class="card slim" id="simcard" hidden>
       <h2>Simulation</h2>
       <div class="row">
         <select id="scene"></select>
@@ -175,7 +196,7 @@
       </div>
     </div>
 
-    <div class="card" id="calcard" hidden>
+    <div class="card slim" id="calcard" hidden>
       <h2>Camera calibration</h2>
       <div class="row">
         <span id="calstatus" class="hint"></span>
@@ -463,6 +484,8 @@ $('calclear').onclick = act(async () => { await api(`/api/calibration/${$('calca
   $('mode').textContent = info.mode === 'sim' ? 'SIMULATION' : 'REAL ARM';
   $('mode').classList.add(info.mode);
   info.cameras.forEach(startCamera);
+  $('cams').style.setProperty('--others', Math.max(1, info.cameras.length - 1));
+  $('cams').classList.toggle('solo', info.cameras.length < 2);
   for (const [id, name] of Object.entries(info.models)) $('model').append(new Option(name, id, false, id === info.model));
   for (const e of info.efforts) $('effort').append(new Option('Effort: ' + e, e, false, e === info.effort));
   if (info.mode === 'sim') {
