@@ -243,6 +243,17 @@ def create_app(cfg: Config) -> FastAPI:
         speed = min(1.0, max(0.05, float(body.get("speed", 0.8))))
         return await robot_call(ctx.robot.go_pose, str(body.get("name")), speed)
 
+    @app.post("/api/move")
+    async def move(body: dict):
+        """Manual motion of the gripper point to x, y, z (bring-up and accuracy checks). Same safety checks as every motion."""
+        require_idle()
+        speed = min(1.0, max(0.05, float(body.get("speed", 0.5))))
+        pitch = None if body.get("pitch") is None else float(body["pitch"])
+        roll = None if body.get("roll") is None else float(body["roll"])
+        return await robot_call(
+            ctx.robot.move_to, float(body["x"]), float(body["y"]), float(body["z"]), pitch, roll, speed, bool(body.get("linear", False))
+        )
+
     @app.post("/api/sim/reset")
     async def sim_reset(body: dict):
         require_idle()

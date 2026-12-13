@@ -126,6 +126,7 @@ class Robot:
             "mode": self.backend.name,
             "motors_on": self.backend.torque_on,
             "tcp": pose.as_dict(),
+            "tip": [round(float(v), 4) for v in self.kin.tip(q)],  # tip of the fixed jaw
             "gripper_percent": round(float(gripper_to_percent(q[5])), 1),
             "holding_object": self._still_holding(q),
             "jaw_yaw_deg": round(self.kin.jaw_yaw(q), 1),
@@ -162,11 +163,27 @@ class Robot:
         if park and self.backend.torque_on and not self.stop_event.is_set():
             try:
                 self.rest()
+                self._settle()
             except RobotError:
                 pass
         self.backend.set_torque(False)
         self._target = None
         return self.state()
+
+    def _settle(self) -> None:
+        """Lower the folded gripper to just above the table, so the arm hardly drops when the motors go off."""
+        cur = self._current_target()
+        margin = self.limits.floor_margin
+        best, height = None, self.kin.lowest_point(cur)
+        for step in range(1, 21):
+            q = cur.copy()
+            q[3] = cur[3] + math.radians(2.0 * step)
+            low = self.kin.lowest_point(q)
+            if low >= height or low < margin + 0.008 or self.kin.check(q, margin) is not None:
+                break
+            best, height = q, low
+        if best is not None:
+            self._run_path([best], 0.4)
 
     def stop(self) -> None:
         """Abort the running motion and refuse new ones until `clear_stop()`. The arm holds its position."""
