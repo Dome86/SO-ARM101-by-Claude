@@ -18,8 +18,13 @@ class RobotAPI:
 
     def __init__(self, robot: Robot):
         self._r = robot
-        for name in ("state", "move_to", "move_rel", "move_joints", "gripper", "open_gripper", "close_gripper", "pick", "place", "home", "rest", "roll_for_yaw"):
+        for name in ("move_to", "move_rel", "move_joints", "gripper", "open_gripper", "close_gripper", "pick", "approach", "grasp", "place", "go_pose", "home", "rest", "roll_for_yaw"):
             setattr(self, name, getattr(robot, name))
+
+    def state(self) -> dict:
+        """Current state of the arm. `holding_object` is certain here: the jaws close further first if they have to find out."""
+        self._r.check_hold()
+        return self._r.state()
 
     def reachable(self, x: float, y: float, z: float, pitch: float | None = None, roll: float = 0.0) -> dict:
         """Check a target without moving: {'ok': True, 'pitch': ...} or {'ok': False, 'reason': ...}."""

@@ -44,6 +44,7 @@ def test_losing_the_object_is_noticed(rig):
         adr = backend.model.jnt_qposadr[backend.model.body("cube_red").jntadr[0]]
         backend.data.qpos[adr : adr + 3] = (0.25, -0.20, 0.02)
     time.sleep(0.6)
+    assert not robot.check_hold()  # the jaws close all the way to find out
     assert not robot.state()["holding_object"]
 
 
@@ -131,3 +132,35 @@ def test_rotated_cube_is_located_and_grasped_by_yaw(rig):
     result = robot.pick(blob["x"], blob["y"], 0.016, width=min(blob["size"]), yaw=blob["yaw_deg"])
     assert result["holding_object"]
     assert backend.object_positions()["cube_green"][2] > 0.04
+
+
+def test_careful_grasp_in_two_steps_with_a_correction_in_between(rig):
+    backend, robot = rig
+    x, y, _ = backend.object_positions()["cube_red"]
+    with pytest.raises(RobotError, match="approach"):
+        robot.grasp()  # nothing to finish yet
+    state = robot.approach(x + 0.012, y, 0.016, width=0.028)  # the position is 12 mm off
+    assert abs(state["tcp"]["z"] - 0.046) < 0.004  # stopped 3 cm above the grasp height
+    assert state["gripper_percent"] > 30 and backend.object_positions()["cube_red"][2] < 0.02  # open, cube untouched
+    before = robot.state()["tcp"]
+    robot.move_rel(dx=-0.012)  # what a look through the gripper camera would lead to
+    result = robot.grasp()
+    assert result["holding_object"]
+    assert backend.object_positions()["cube_red"][2] > 0.04  # lifted
+    assert abs(result["tcp"]["x"] - (before["x"] - 0.012)) < 0.004  # went down where the correction left it
+    with pytest.raises(RobotError, match="approach"):
+        robot.grasp()  # one approach, one grasp
+
+
+def test_speed_applies_to_the_whole_pick(rig):
+    backend, robot = rig
+    x, y, _ = backend.object_positions()["cube_red"]
+    t0 = robot.moving_time
+    assert robot.pick(x, y, 0.016, width=0.028)["holding_object"]
+    fast = robot.moving_time - t0
+    robot.place(x, y, 0.018)
+    robot.home()
+    x, y, _ = backend.object_positions()["cube_red"]
+    t0 = robot.moving_time
+    assert robot.pick(x, y, 0.016, width=0.028, speed=0.4)["holding_object"]
+    assert robot.moving_time - t0 > 1.6 * fast

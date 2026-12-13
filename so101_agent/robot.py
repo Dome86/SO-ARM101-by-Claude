@@ -67,6 +67,7 @@ class Robot:
     # The servos are plain P controllers: under gravity they stop short of the commanded angle, up to
     # 3 deg, which is more than 1 cm at the gripper when the arm reaches out. After a motion the command
     # is therefore nudged until the measured angles match the target (`_trim`, kept for the next motion).
+    SQUEEZE = math.radians(12.0)  # how far beyond the contact the jaws are commanded when they hold something
     MAX_TRIM = math.radians(4.0)
     TRIM_TOLERANCE = math.radians(0.2)
 
@@ -81,6 +82,9 @@ class Robot:
         self.last_trim_error = 0.0  # rad, largest joint error left after the last motion
         self._grip_force = self.limits.default_grip_force
         self.holding = False
+        self._grasp_plan: dict | None = None  # set by approach(), used by grasp()
+        self._grip_goal = 0.0  # where the last gripper command wanted the jaws (rad)
+        self._squeezed_at = 0.0  # when the grip was last tightened
         self._held_offset: float | None = None  # how far the centre of the held object is from the TCP, towards the fixed jaw
         # shoulder_pan (deg) of the folded poses 'home' and 'rest'. -90 folds the arm to the robot's left,
         # which keeps it off something that lies in front of the base (a chess board).
@@ -144,14 +148,68 @@ class Robot:
         return out
 
     def _still_holding(self, q: np.ndarray) -> bool:
-        """An object counts as held only while it keeps the jaws from reaching their commanded position.
+        """Whether an object is in the gripper, as far as the jaws can tell (see _grip_step)."""
+        if not self.holding:
+            return False
+        free = self.backend.torque_on and not self.stop_event.is_set() and self._motion.acquire(blocking=False)
+        try:
+            return self._grip_step(q, free) != "gone"
+        finally:
+            if free:
+                self._motion.release()
 
-        After a grasp the jaws are commanded slightly further closed than where the object stopped them;
-        when they get there, the object has slipped out.
+    def _grip_step(self, q: np.ndarray, may_move: bool) -> str:
+        """Look at the grip once: 'firm', 'gone' or 'following'.
+
+        After a grasp the jaws are commanded a little beyond where the object stopped them, never towards
+        "fully closed" against it. An object counts as held while it keeps them away from that command. When
+        they get there, either the object is gone or it has given way (soft, or round and sliding to a narrower
+        place) - and then it is held with almost no force, because the force comes from the gap between where
+        the jaws are and where they are told to be. So the command follows the jaws, a step at a time: a held
+        object stops them again, with a firm grip; without one they end up closed, and only then is it 'gone'.
         """
-        if self.holding and self._target is not None and q[5] - self._target[5] < math.radians(3.0):
+        if not self.holding or self._target is None:
+            return "gone"
+        if time.monotonic() - self._squeezed_at < 0.3:
+            return "following"  # the jaws are still reacting to the last step
+        gap = q[5] - self._target[5]
+        if gap >= self.SQUEEZE / 2:
+            return "firm"
+        if self._target[5] <= self._grip_goal + 1e-6:  # commanded all the way
+            if gap >= math.radians(3.0):
+                return "firm"  # something thin
             self.holding = False
-        return self.holding
+            return "gone"
+        if may_move:
+            cmd = self._target.copy()
+            cmd[5] = max(self._grip_goal, float(q[5]) - self.SQUEEZE)
+            self._send(cmd)
+            self._squeezed_at = time.monotonic()
+        return "following"
+
+    def _settle_grip(self, locked: bool = False, timeout: float = 4.0) -> None:
+        """Wait until it is certain whether the gripper holds something. locked: the caller holds the motion lock."""
+        t0 = time.monotonic()
+        while self.holding and time.monotonic() - t0 < timeout:
+            self._check_stop()
+            if locked:
+                state = self._grip_step(self.joints(), True)
+            elif self._motion.acquire(timeout=1.0):
+                try:
+                    state = self._grip_step(self.joints(), self.backend.torque_on)
+                finally:
+                    self._motion.release()
+            else:
+                break
+            if state != "following":
+                break
+            time.sleep(0.1)
+
+    def check_hold(self) -> bool:
+        """Whether the gripper holds an object. Takes up to a few seconds if the jaws have to find out by closing further."""
+        if self.backend.torque_on and not self.stop_event.is_set():
+            self._settle_grip()
+        return self._still_holding(self.joints())
 
     # ------------------------------------------------------------------ power / stop
     def _folded(self, q: np.ndarray) -> bool:
@@ -203,6 +261,10 @@ class Robot:
     def stop(self) -> None:
         """Abort the running motion and refuse new ones until `clear_stop()`. The arm holds its position."""
         self.stop_event.set()
+        if self._target is not None:
+            # the jaws keep their command, but from now on they do not close further on their own (see _grip_step),
+            # not even after the stop is released: whatever made the operator press STOP may be between them
+            self._grip_goal = max(self._grip_goal, float(self._target[5]))
         if self.backend.torque_on and not self.busy:
             self._hold()
 
@@ -368,10 +430,13 @@ class Robot:
                 closing = goal < start
                 blocked = closing and gripper_to_percent(reached) - percent > 4.0
                 self.holding = bool(blocked)
+                self._grip_goal = goal
                 if blocked:
                     # do not keep pushing towards "fully closed": squeeze only a little beyond the contact
-                    cur[5] = max(goal, reached - math.radians(12.0))
+                    cur[5] = max(goal, reached - self.SQUEEZE)
                     self._send(cur)
+                    self._squeezed_at = time.monotonic()
+                    self._settle_grip(locked=True)
                 self.moving_time += time.monotonic() - t0
                 self.last_motion_end = time.monotonic()
             finally:
@@ -406,7 +471,7 @@ class Robot:
             roll += 180.0
         return roll
 
-    def pick(self, x: float, y: float, z: float = 0.016, width: float = 0.03, roll: float = 0.0, force: float | None = None, lift: float = 0.05, yaw: float | None = None, clearance: float | None = None, pitch: float = 90.0, jaw_offset: float | None = None) -> dict:
+    def pick(self, x: float, y: float, z: float = 0.016, width: float = 0.03, roll: float = 0.0, force: float | None = None, lift: float = 0.05, yaw: float | None = None, clearance: float | None = None, pitch: float = 90.0, jaw_offset: float | None = None, speed: float = 1.0) -> dict:
         """Top-down grasp of an object whose centre is at (x, y) and that is `width` wide between the jaws.
 
         Opens the gripper a little wider than the object, approaches from above, descends until
@@ -420,7 +485,50 @@ class Robot:
         jaw_offset: distance (m) from the TCP to where the fixed jaw touches this object, if known precisely
                     (it depends on how deep the object sits between the jaws). place() then puts the centre
                     of the object, not the TCP, on its target.
+        speed: factor for all motions of the grasp (the descent and the lift run at 0.6 of it).
         """
+        g = self._prepare_grasp(x, y, z, width, roll, yaw, clearance, pitch, jaw_offset, lift)
+        self.move_to(g["x"], g["y"], g["z_above"], pitch=g["pitch_above"], roll=g["roll"], speed=speed)
+        return self._close_and_lift(g, force, speed)
+
+    def approach(self, x: float, y: float, z: float = 0.016, width: float = 0.03, roll: float = 0.0, yaw: float | None = None, height: float = 0.03, lift: float = 0.05, clearance: float | None = None, pitch: float = 90.0, jaw_offset: float | None = None, speed: float = 1.0) -> dict:
+        """First half of a careful grasp: like pick(), but stop with the open gripper `height` above the grasp height.
+
+        Look through the gripper camera then: the object must lie between the two jaws. Correct with
+        move_rel(dx, dy) if it does not, and finish with grasp(). Worth the extra step whenever the position
+        of the object is known only to a centimetre or so.
+        """
+        g = self._prepare_grasp(x, y, z, width, roll, yaw, clearance, pitch, jaw_offset, lift)
+        self.move_to(g["x"], g["y"], g["z_above"], pitch=g["pitch_above"], roll=g["roll"], speed=speed)
+        if 0.0 < height < g["z_above"] - z:
+            try:
+                p = self.kin.ik_auto(g["x"], g["y"], z + height, g["roll"], prefer=g["pitch"], seed=self._current_target())[1]
+            except KinematicsError as e:
+                raise RobotError(str(e)) from None
+            self.move_to(g["x"], g["y"], z + height, pitch=p, roll=g["roll"], speed=0.6 * speed, linear=True)
+        self._grasp_plan = g
+        return self.state()
+
+    def grasp(self, force: float | None = None, speed: float = 1.0) -> dict:
+        """Second half of a careful grasp: straight down from where the TCP is now, close, lift (see approach())."""
+        g = self._grasp_plan
+        if g is None:
+            raise RobotError("There is no grasp to finish: call approach(x, y, ...) first.")
+        pose = self.kin.fk(self._current_target())
+        if math.hypot(pose.x - g["x"], pose.y - g["y"]) > 0.05:
+            self._grasp_plan = None
+            raise RobotError("The arm has moved more than 5 cm away from where approach() left it. Call approach() again.")
+        cur = self._current_target()
+        try:
+            pitch = self.kin.ik_auto(pose.x, pose.y, g["z"], g["roll"], prefer=g["pitch"], seed=cur)[1]
+            z_above, pitch_above = self._approach(pose.x, pose.y, g["z"], g["lift"], pitch, g["roll"], cur)
+        except KinematicsError as e:
+            raise RobotError(str(e)) from None
+        return self._close_and_lift({**g, "x": pose.x, "y": pose.y, "pitch": pitch, "z_above": z_above, "pitch_above": pitch_above}, force, speed)
+
+    def _prepare_grasp(self, x: float, y: float, z: float, width: float, roll: float, yaw: float | None, clearance: float | None, pitch: float, jaw_offset: float | None, lift: float) -> dict:
+        """Open the gripper for an object and work out where the TCP has to go to grasp it."""
+        self._grasp_plan = None
         if width > MAX_GRASP_WIDTH:
             raise RobotError(f"The gripper can only grasp objects up to {MAX_GRASP_WIDTH * 1000:.0f} mm wide (requested {width * 1000:.0f} mm).")
         if yaw is not None:
@@ -443,13 +551,17 @@ class Robot:
             z_above, pitch_above = self._approach(gx, gy, z, lift, pitch, roll, cur)
         except KinematicsError as e:
             raise RobotError(str(e)) from None
-        self.move_to(gx, gy, z_above, pitch=pitch_above, roll=roll)
-        self.move_to(gx, gy, z, pitch=pitch, roll=roll, speed=0.6, linear=True)
+        return {"x": gx, "y": gy, "z": z, "pitch": pitch, "roll": roll, "z_above": z_above, "pitch_above": pitch_above, "lift": lift, "width": width, "jaw_offset": jaw_offset}
+
+    def _close_and_lift(self, g: dict, force: float | None, speed: float) -> dict:
+        self._grasp_plan = None
+        self.move_to(g["x"], g["y"], g["z"], pitch=g["pitch"], roll=g["roll"], speed=0.6 * speed, linear=True)
         grip = self.gripper(0.0, force)
-        self.move_to(gx, gy, z_above, pitch=pitch_above, roll=roll, speed=0.6, linear=True)
+        self.move_to(g["x"], g["y"], g["z_above"], pitch=g["pitch_above"], roll=g["roll"], speed=0.6 * speed, linear=True)
         time.sleep(0.15)
+        self.check_hold()
         state = self.state()
-        self._held_offset = jaw_offset - width / 2 if (jaw_offset is not None and state["holding_object"]) else None
+        self._held_offset = g["jaw_offset"] - g["width"] / 2 if (g["jaw_offset"] is not None and state["holding_object"]) else None
         return {**grip, **state}  # holding_object as it is after the lift
 
     def _approach(self, x: float, y: float, z: float, lift: float, pitch: float, roll: float, seed: np.ndarray) -> tuple[float, float]:
@@ -466,7 +578,7 @@ class Robot:
                 last = e
         raise last
 
-    def place(self, x: float, y: float, z: float = 0.018, roll: float | None = None, lift: float = 0.05, release: float | None = None, yaw: float | None = None, pitch: float = 90.0) -> dict:
+    def place(self, x: float, y: float, z: float = 0.018, roll: float | None = None, lift: float = 0.05, release: float | None = None, yaw: float | None = None, pitch: float = 90.0, speed: float = 1.0) -> dict:
         """Carry the held object to (x, y), lower the TCP to z, open the gripper and retreat upwards.
 
         If the object was taken with pick(..., jaw_offset=...), (x, y) is where its centre ends up: the object
@@ -476,7 +588,9 @@ class Robot:
         release: gripper opening in percent after letting go (default: about 25 mm wider than before).
         pitch: preferred gripper pitch (deg). An object stands upright only if it is set down at the pitch
                at which it was grasped.
+        speed: factor for all motions (lowering and retreating run at about half of it).
         """
+        self._grasp_plan = None
         cur = self._current_target()
         if yaw is not None:
             roll = self.roll_for_yaw(x, y, z, yaw, pitch)
@@ -495,12 +609,12 @@ class Robot:
             z_above, pitch_above = self._approach(x, y, z, lift, pitch, roll, cur)
         except KinematicsError as e:
             raise RobotError(str(e)) from None
-        self.move_to(x, y, z_above, pitch=pitch_above, roll=roll)
-        self.move_to(x, y, z, pitch=pitch, roll=roll, speed=0.5, linear=True)
+        self.move_to(x, y, z_above, pitch=pitch_above, roll=roll, speed=speed)
+        self.move_to(x, y, z, pitch=pitch, roll=roll, speed=0.5 * speed, linear=True)
         self._held_offset = None
         now = gripper_to_percent(self.joints()[5])
         self.gripper(release if release is not None else min(100.0, now + 16.0))
-        self.move_to(x, y, z_above, pitch=pitch_above, roll=roll, speed=0.6, linear=True)
+        self.move_to(x, y, z_above, pitch=pitch_above, roll=roll, speed=0.6 * speed, linear=True)
         return self.state()
 
     # ------------------------------------------------------------------ internals

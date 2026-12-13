@@ -21,6 +21,7 @@ from .vision import CameraCalibration, to_jpeg
 SERVER_NAME = "robot"
 MAX_IMAGES = 4
 MAX_TEXT = 8000
+WRIST_CAMERA = "wrist"  # the camera on the gripper, if there is one
 
 
 def _num(desc: str) -> dict:
@@ -135,13 +136,13 @@ class Toolbox:
 
             try:
                 images = await asyncio.to_thread(run)
-                return self._result("look", json.dumps(r.state(), default=float), images)
+                return self._result("look", json.dumps(await asyncio.to_thread(api.state), default=float), images)
             except Exception as e:  # noqa: BLE001
                 return self._result("look", f"{type(e).__name__}: {e}", is_error=True)
 
         @tool("robot_state", "Current state of the arm: TCP position, pitch, roll, gripper opening, whether it holds an object, joint angles.", {"type": "object", "properties": {}})
         async def robot_state(args):
-            return await self._call("robot_state", r.state)
+            return await self._call("robot_state", api.state)
 
         @tool(
             "move_to",
@@ -194,10 +195,10 @@ class Toolbox:
             "go_pose",
             "Move to a named pose: 'home' folds the arm back so that the cameras see the whole table; 'side' is like home but turned "
             "to the robot's left, leaving the area in front of the base completely free; 'rest' is the parking pose.",
-            {"type": "object", "properties": {"name": {"type": "string", "enum": ["home", "side", "rest"]}}, "required": ["name"]},
+            {"type": "object", "properties": {"name": {"type": "string", "enum": ["home", "side", "rest"]}, "speed": _num("speed factor 0.1-1.5 (default 1.0)")}, "required": ["name"]},
         )
         async def go_pose(args):
-            return await self._call("go_pose", lambda: r.go_pose(args["name"]))
+            return await self._call("go_pose", lambda: r.go_pose(args["name"], args.get("speed", 1.0)))
 
         @tool(
             "pick",
@@ -213,24 +214,67 @@ class Toolbox:
                     "yaw": _num("table direction in degrees (from the x axis towards y) along which the jaws close, e.g. across two parallel faces of a box. Overrides roll."),
                     "roll": _num("wrist roll in degrees (default 0 = jaws close along the radial direction). Prefer yaw."),
                     "force": _num("squeezing force 0.05-0.8"),
+                    "speed": _num("speed factor 0.1-1.5 for the whole grasp (default 1.0)"),
                 },
                 "required": ["x", "y"],
             },
         )
         async def pick(args):
-            return await self._call("pick", lambda: api.pick(args["x"], args["y"], args.get("z", 0.016), args.get("width", 0.03), args.get("roll", 0.0), args.get("force"), yaw=args.get("yaw")))
+            return await self._call("pick", lambda: api.pick(args["x"], args["y"], args.get("z", 0.016), args.get("width", 0.03), args.get("roll", 0.0), args.get("force"), yaw=args.get("yaw"), speed=args.get("speed", 1.0)))
+
+        @tool(
+            "approach",
+            "First half of a careful grasp: like pick, but stop with the open gripper a little above the grasp height and return "
+            "the picture of the gripper camera. Check in it that the object lies between the two jaws; if not, shift with move_to/"
+            "robot.move_rel and look again. Then call grasp. Use this instead of pick whenever the object's position may be a centimetre off.",
+            {
+                "type": "object",
+                "properties": {
+                    "x": _num("metres"),
+                    "y": _num("metres"),
+                    "z": _num("TCP height at which the object will be grasped (default 0.016)"),
+                    "width": _num("width of the object between the jaws in metres (default 0.03)"),
+                    "yaw": _num("table direction in degrees along which the jaws close. Overrides roll."),
+                    "roll": _num("wrist roll in degrees (default 0). Prefer yaw."),
+                    "height": _num("how far above the grasp height to stop, in metres (default 0.03; more for tall objects)"),
+                    "speed": _num("speed factor 0.1-1.5 (default 1.0)"),
+                },
+                "required": ["x", "y"],
+            },
+        )
+        async def approach(args):
+            def run():
+                state = api.approach(args["x"], args["y"], args.get("z", 0.016), args.get("width", 0.03), args.get("roll", 0.0), yaw=args.get("yaw"), height=args.get("height", 0.03), speed=args.get("speed", 1.0))
+                time.sleep(0.3)  # let the picture come to rest
+                return state, [(f"Camera '{n}' with the open gripper above the object:", self.cam.capture(n)) for n in self.cam.names if n == WRIST_CAMERA]
+
+            try:
+                state, images = await asyncio.to_thread(run)
+            except Exception as e:  # noqa: BLE001 - the agent should see every failure
+                return self._result("approach", f"{type(e).__name__}: {e}", is_error=True)
+            note = "" if images else f" (no camera named '{WRIST_CAMERA}': check with look instead)"
+            return self._result("approach", json.dumps(state, default=float) + note, images)
+
+        @tool(
+            "grasp",
+            "Second half of a careful grasp, after approach: straight down from where the gripper is now (including any shift you made), "
+            "close, lift. holding_object in the result says whether the object is in the gripper after the lift.",
+            {"type": "object", "properties": {"force": _num("squeezing force 0.05-0.8"), "speed": _num("speed factor 0.1-1.5 (default 1.0)")}},
+        )
+        async def grasp(args):
+            return await self._call("grasp", lambda: api.grasp(args.get("force"), args.get("speed", 1.0)))
 
         @tool(
             "place",
             "Carry the held object to (x, y), lower the TCP to height z, open the gripper and retreat upwards.",
             {
                 "type": "object",
-                "properties": {"x": _num("metres"), "y": _num("metres"), "z": _num("TCP height at release (default 0.018)"), "yaw": _num("table direction of the jaws at release in degrees (default: keep the wrist roll)"), "roll": _num("wrist roll in degrees (default: keep)")},
+                "properties": {"x": _num("metres"), "y": _num("metres"), "z": _num("TCP height at release (default 0.018)"), "yaw": _num("table direction of the jaws at release in degrees (default: keep the wrist roll)"), "roll": _num("wrist roll in degrees (default: keep)"), "speed": _num("speed factor 0.1-1.5 (default 1.0)")},
                 "required": ["x", "y"],
             },
         )
         async def place(args):
-            return await self._call("place", lambda: api.place(args["x"], args["y"], args.get("z", 0.018), args.get("roll"), yaw=args.get("yaw")))
+            return await self._call("place", lambda: api.place(args["x"], args["y"], args.get("z", 0.018), args.get("roll"), yaw=args.get("yaw"), speed=args.get("speed", 1.0)))
 
         @tool(
             "run_python",
@@ -277,6 +321,6 @@ class Toolbox:
                 text += f" Camera check: {out['camera_check']}."
             return self._result("chess_move", text + "\n" + out["position"])
 
-        tools = [look, robot_state, move_to, move_joints, gripper, go_pose, pick, place, run_python, chess_state, chess_move]
+        tools = [look, robot_state, move_to, move_joints, gripper, go_pose, pick, approach, grasp, place, run_python, chess_state, chess_move]
         server = create_sdk_mcp_server(SERVER_NAME, "1.0.0", tools)
         return server, [f"mcp__{SERVER_NAME}__{t.name}" for t in tools]

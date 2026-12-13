@@ -207,7 +207,11 @@ What went wrong on the way, and what it taught:
   the arm and up in the twin. Hence the emphasis in the [checklist](#first-start-on-the-real-arm).
 - **Look before closing.** The grasp that worked was the one where Claude stopped a few centimetres above the object and
   checked through the gripper camera that it sat between the jaws. Finding a dark red object by colour in a dim picture
-  was 1–2 cm off.
+  was 1–2 cm off. That way of grasping is now built in: `approach` stops above the object and returns the gripper
+  camera's picture, `grasp` finishes from wherever Claude shifted the gripper to.
+- **A soft object fooled the gripper.** The strawberry gave way under the jaws; they reached the position they were told
+  to go to, and the app took that for "dropped" while the object was still there, held with hardly any force. The grip
+  now follows an object that gives way and squeezes again, and "dropped" is reported only once the jaws have closed.
 - **A blocked wrist.** Turning the wrist far in one direction was stopped: by its own end stop, as turning it by hand
   later showed (free from −167° to +168°). LeRobot's calibration treats the wrist roll as a full turn, so the app did not
   know. The servo's encoder also jumps at one angle, and a wrist that overshot it would be driven the long way round into
@@ -216,8 +220,10 @@ What went wrong on the way, and what it taught:
 Not tried or known to be weak on the real arm:
 
 - Chess, objects other than the one above, and anything like a series of runs.
-- `holding_object` was wrong in both directions on the real gripper; confirm a grasp with a camera.
-- `pick`, `place` and `go_pose` take no speed, so a task that asks for slow motions makes Claude drive every step itself.
+- `approach`/`grasp`, the grip that follows a yielding object, and `speed` on `pick`, `place` and `go_pose` came out of
+  that run and have so far only been tested in the simulation and on a simulated gripper.
+- `holding_object` knows that the jaws were stopped, not by what: with the strawberry caught beside a jaw it said
+  "holding". Confirm a grasp with a camera.
 - The gripper camera is not calibrated; Claude uses its picture by eye.
 - Occasionally a camera delivers no pictures after the app starts; starting the app again fixed it.
 
@@ -227,8 +233,8 @@ Not tried or known to be weak on the real arm:
 Browser (task, STOP, cameras, log)
         │  HTTP + WebSocket
 server.py ── agent.py ── Claude (Agent SDK) ──┐
-        │                                     │ Tools: look, move_to, pick, place, gripper,
-        │                                     │ go_pose, run_python, chess_move, …
+        │                                     │ Tools: look, move_to, pick, approach, grasp,
+        │                                     │ place, gripper, go_pose, run_python, chess_move, …
      robot.py  ◄──────────────────────────────┘
    (checks, trajectories, STOP)
         │
@@ -263,7 +269,7 @@ python -m pytest
 
 The tests run without hardware and without Claude: kinematics, picking and placing in the simulation, STOP, blockage detection,
 camera conversion and calibration, the conversion of the real arm's servo values, the sag correction and the automatic
-parking on a simulated servo, and chess (moves, captures, castling, recognising the human's move with the camera).
+parking on a simulated servo, the grip on rigid, yielding and lost objects on a simulated gripper, and chess (moves, captures, castling, recognising the human's move with the camera).
 They take about four minutes.
 
 ## Licence of the robot models
