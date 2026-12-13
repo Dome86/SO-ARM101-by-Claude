@@ -224,6 +224,11 @@ class RealBackend(Backend):
         return health
 
     @property
+    def camera_indices(self) -> dict[int, str]:
+        """Which camera index of the computer each of the arm's cameras uses."""
+        return {cam.index: name for name, cam in self._cameras.items()}
+
+    @property
     def camera_names(self) -> list[str]:
         return list(self._cameras)
 

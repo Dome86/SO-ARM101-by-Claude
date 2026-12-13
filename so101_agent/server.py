@@ -19,7 +19,8 @@ from .agent import AgentSession
 from .backends.base import Backend
 from .backends.sim import SimBackend
 from .chess_game import ChessError, ChessGame, ChessSetup
-from .config import EFFORTS, MODELS, Config
+from . import settings
+from .config import EFFORTS, MODELS, Config, ConfigError, load_config
 from .model import SCENES
 from .robot import Robot, RobotError
 from .vision import CameraCalibration, to_jpeg
@@ -32,13 +33,25 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CALIBRATION_SPOTS = [(0.14, -0.14), (0.14, 0.14), (0.27, -0.09), (0.27, 0.09), (0.20, 0.0), (0.22, -0.17), (0.22, 0.17), (0.29, 0.0)]
 
 
+def check_reachable(cfg: Config) -> None:
+    """Fail early, with a message for the operator, where connecting cannot work."""
+    if cfg.mode != "real":
+        return
+    if not cfg.serial_port:
+        raise ConfigError("The serial port of the real arm is missing: choose it on the Configuration page, set port = \"/dev/tty...\" under [real] in config.toml, or pass --port.")
+    if cfg.serial_port.startswith("/dev/") and not Path(cfg.serial_port).exists():
+        raise ConfigError(
+            f"The arm is not connected: there is no serial port {cfg.serial_port} right now. "
+            "Plug in the arm's USB cable and its power supply, or choose another port on the Configuration page."
+        )
+
+
 def make_backend(cfg: Config) -> Backend:
     if cfg.mode == "sim":
         return SimBackend(scene=cfg.scene)
     from .backends.real import RealBackend
 
-    if not cfg.serial_port:
-        raise SystemExit("The serial port of the real arm is missing: set port = \"/dev/tty...\" under [real] in config.toml or pass --port.")
+    check_reachable(cfg)
     return RealBackend(cfg.serial_port, cfg.robot_id, cfg.cameras, cfg.offsets_deg, limits_deg=cfg.limits_deg)
 
 
@@ -47,29 +60,104 @@ class App:
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.backend = make_backend(cfg)
+        self.backend: Backend | None = None
         self.robot: Robot | None = None
-        self.calibration = CameraCalibration(cfg.calibration_file)
+        self.calibration: CameraCalibration | None = None
         self.agent: AgentSession | None = None
         self.chess: ChessGame | None = None
         self.sockets: set[WebSocket] = set()
         self.backlog: list[dict] = []
         self.calibration_step = 0
+        self.switching = False  # between two backends: nothing may use the arm
 
-    def start(self) -> None:
-        self.backend.connect()
-        self.robot = Robot(self.backend, self.cfg.limits)
-        self._sim_calibration()
-        options = {k: v for k, v in self.cfg.chess.items() if k != "enabled"}
+    def start(self, cfg: Config | None = None) -> None:
+        """Connect to the simulation or the arm that `cfg` names and build everything that hangs on it."""
+        cfg = cfg or self.cfg
+        self._adopt(cfg, *self._open(cfg))
+
+    @staticmethod
+    def _open(cfg: Config) -> tuple[Backend, ChessSetup]:
+        """The slow part, which may fail: check the settings and connect. Changes nothing in the app."""
+        options = {k: v for k, v in cfg.chess.items() if k != "enabled"}
         if "bin" in options:
             options["bin"] = tuple(options["bin"])
         try:
             setup = ChessSetup(**options)
         except TypeError as e:
-            raise SystemExit(f"config.toml: unknown entry in [chess]: {e}") from None
+            raise ConfigError(f"config.toml: unknown entry in [chess]: {e}") from None
+        backend = make_backend(cfg)
+        try:
+            backend.connect()
+        except BaseException:
+            try:
+                backend.close()
+            except Exception:  # noqa: BLE001 - the connection error is the one to report
+                log.debug("closing a backend that failed to connect", exc_info=True)
+            raise
+        return backend, setup
+
+    def _adopt(self, cfg: Config, backend: Backend, setup: ChessSetup) -> None:
+        """Make a connected backend the one the app works with (on the event loop: the agent session needs it)."""
+        self.cfg, self.backend = cfg, backend
+        self.calibration = CameraCalibration(cfg.calibration_file)
+        self.calibration_step = 0
+        self.robot = Robot(self.backend, self.cfg.limits)
+        self._sim_calibration()
         self.chess = ChessGame(self.robot, setup, self.calibration, self.backend if isinstance(self.backend, SimBackend) else None)
         self.apply_scene()
         self.agent = AgentSession(self.cfg, self.robot, self.calibration, self.broadcast, self.chess)
+
+    async def shutdown(self, park: bool = True) -> None:
+        """Stop Claude, switch the motors off (parking the arm first if asked) and let go of the arm or the simulation."""
+        await self.agent.stop()
+        await self.agent.close()
+        try:
+            await asyncio.to_thread(self.robot.motors_off, park)
+        finally:
+            await asyncio.to_thread(self.backend.close)
+
+    async def switch(self, mode: str) -> None:
+        """Go to the simulation or the real arm (or connect again in the same mode) with the settings as config.toml has them now.
+
+        The arm is never moved for this: on the real arm the motors must already be off. If the new connection
+        fails, the app goes back to where it was, or to the simulation if that fails too, and the error is raised.
+        """
+        if self.switching:
+            raise RobotError("The app is already switching.")
+        if self.agent.running:
+            raise RobotError("Claude is controlling the arm right now. Press STOP first or wait for the task to finish.")
+        if self.cfg.mode == "real" and self.backend.torque_on:
+            raise RobotError("The motors of the real arm are on. Switch them off first; the arm parks itself and can then be left.")
+        if self.robot.busy:
+            raise RobotError("The arm is moving. Wait until it has stopped.")
+        new = load_config(self.cfg.path, **{**self.cfg.overrides, "mode": mode})
+        check_reachable(new)  # an unplugged arm is noticed here, before anything is given up
+        old = self.cfg
+        self.switching = True
+        try:
+            await self.shutdown(park=False)
+            # Connecting happens here on the main thread, as at start-up, although it holds up the web server for
+            # a few seconds: macOS lets a program ask for camera access from its main thread only.
+            try:
+                self._adopt(new, *self._open(new))
+            except BaseException as e:
+                problem = e if isinstance(e, Exception) else RuntimeError(str(e) or type(e).__name__)
+                log.warning("switching to %s failed: %s", new.mode, problem)
+                # back to where the app was; the simulation with default settings always works
+                for cfg in (old, Config(mode="sim", path=old.path, overrides=old.overrides, data_dir=old.data_dir)):
+                    try:
+                        self._adopt(cfg, *self._open(cfg))
+                        break
+                    except Exception:  # noqa: BLE001 - try the next one
+                        log.exception("going back to %s failed", cfg.mode)
+                raise problem from None
+        finally:
+            self.switching = False
+            self.backlog.clear()
+            self.broadcast({"type": "mode", "mode": self.cfg.mode})
+            now = "the simulation" if self.cfg.mode == "sim" else f"the real arm on {self.cfg.serial_port}"
+            failed = "" if self.cfg is new else f"Switching to {'the simulation' if mode == 'sim' else 'the real arm'} did not work. "
+            self.broadcast({"type": "info", "text": f"{failed}Now running {now}. The motors are off.", "t": time.time()})
 
     def _sim_calibration(self) -> None:
         if isinstance(self.backend, SimBackend):  # simulated cameras are known exactly
@@ -95,7 +183,7 @@ class App:
     def broadcast(self, event: dict) -> None:
         if event.get("type") == "reset":
             self.backlog.clear()
-        elif event.get("type") != "state":
+        elif event.get("type") not in ("state", "mode"):
             self.backlog.append(event)
             del self.backlog[:-600]
         for ws in list(self.sockets):
@@ -122,32 +210,39 @@ class App:
         }
 
 
+def _short(e: Exception) -> str:
+    text = " ".join(str(e).split()) or type(e).__name__
+    text = text if len(text) <= 300 else text[:300] + " …"
+    return text if text.endswith((".", "!", "?", "…")) else text + "."
+
+
 def create_app(cfg: Config) -> FastAPI:
     ctx = App(cfg)
+    host = cfg.host  # the address the web server listens on cannot change while it runs
 
     async def ticker() -> None:
         last_park = time.monotonic()
         while True:
             await asyncio.sleep(0.33)
+            if ctx.switching:
+                continue
             if ctx.sockets:
                 ctx.broadcast(await asyncio.to_thread(ctx.snapshot))
-            if cfg.auto_park_s > 0 and time.monotonic() - last_park > 2.0:
+            if ctx.cfg.auto_park_s > 0 and time.monotonic() - last_park > 2.0:
                 last_park = time.monotonic()
-                if await asyncio.to_thread(ctx.robot.auto_park, cfg.auto_park_s):
+                if await asyncio.to_thread(ctx.robot.auto_park, ctx.cfg.auto_park_s):
                     ctx.broadcast({"type": "info", "text": "The arm was idle for a while and has been moved to the home position to protect the motors.", "t": time.time()})
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        ctx.start()
+        try:
+            ctx.start()
+        except ConfigError as e:
+            raise SystemExit(str(e)) from None
         task = asyncio.create_task(ticker())
         yield
         task.cancel()
-        await ctx.agent.stop()
-        await ctx.agent.close()
-        try:
-            await asyncio.to_thread(ctx.robot.motors_off, True)
-        finally:
-            ctx.backend.close()
+        await ctx.shutdown(park=True)
 
     app = FastAPI(title="SO-101 Claude Agent", lifespan=lifespan)
 
@@ -155,11 +250,13 @@ def create_app(cfg: Config) -> FastAPI:
     async def local_only(request: Request, call_next):
         # The app can move a robot and run code, so other websites must not be able to call it:
         # reject requests whose Host/Origin is not this server itself.
-        if cfg.host in LOCAL_HOSTS:
-            host = (request.headers.get("host") or "").rsplit(":", 1)[0].strip("[]")
+        if host in LOCAL_HOSTS:
+            client = (request.headers.get("host") or "").rsplit(":", 1)[0].strip("[]")
             origin = request.headers.get("origin")
-            if host not in LOCAL_HOSTS or (origin and urlparse(origin).hostname not in LOCAL_HOSTS):
+            if client not in LOCAL_HOSTS or (origin and urlparse(origin).hostname not in LOCAL_HOSTS):
                 return JSONResponse({"detail": "forbidden"}, status_code=403)
+        if ctx.switching and request.url.path.startswith("/api/") and request.url.path != "/api/info":
+            return JSONResponse({"detail": "The app is switching between the simulation and the real arm. One moment …"}, status_code=503)
         return await call_next(request)
 
     def robot_call(fn, *args):
@@ -185,17 +282,97 @@ def create_app(cfg: Config) -> FastAPI:
     @app.get("/api/info")
     async def info():
         return {
-            "mode": cfg.mode,
+            "mode": ctx.cfg.mode,
             "cameras": ctx.ui_cameras,
             "agent_cameras": ctx.backend.camera_names,
             "calibrated": [c for c in ctx.backend.camera_names if ctx.calibration.has(c)],
             "models": MODELS,
             "efforts": EFFORTS,
-            "model": cfg.model,
-            "effort": cfg.effort,
-            "scenes": {k: v["title"] for k, v in SCENES.items()} if cfg.mode == "sim" else {},
+            "model": ctx.cfg.model,
+            "effort": ctx.cfg.effort,
+            "scenes": {k: v["title"] for k, v in SCENES.items()} if ctx.cfg.mode == "sim" else {},
             "scene": getattr(ctx.backend, "scene", None),
+            "switching": ctx.switching,
         }
+
+    # ------------------------------------------------------------------ simulation <-> real arm, configuration
+    @app.post("/api/mode")
+    async def set_mode(body: dict):
+        """Switch to the simulation or the real arm; the same mode again connects anew with the saved settings."""
+        mode = body.get("mode")
+        if mode not in ("sim", "real"):
+            raise HTTPException(400, "mode must be 'sim' or 'real'")
+        try:
+            await ctx.switch(mode)
+        except RobotError as e:  # nothing was changed
+            raise HTTPException(409, str(e)) from None
+        except Exception as e:  # noqa: BLE001 - e.g. the arm does not answer on that port
+            where = "the simulation" if ctx.cfg.mode == "sim" else "the real arm"
+            if isinstance(e, ConfigError):
+                raise HTTPException(400, f"{_short(e)} The app is running {where}.") from None
+            what = "The real arm could not be connected" if mode == "real" else "The simulation could not be started"
+            raise HTTPException(502, f"{what}: {_short(e)} The app is running {where}.") from None
+        return {"ok": True, "mode": ctx.cfg.mode}
+
+    def config_state(values: dict | None = None) -> dict:
+        path = ctx.cfg.path
+        try:
+            values = values or settings.read(path)
+            problem = None
+        except (ConfigError, ValueError) as e:
+            values, problem = None, str(e)
+        running = ctx.cfg
+        return {
+            "file": path.name,
+            "folder": str(path.resolve().parent),
+            "exists": path.is_file(),
+            "problem": problem,
+            "values": values,
+            "running": {"mode": running.mode, "port": running.serial_port, "motors_on": bool(ctx.backend.torque_on)},
+            # what the command line fixed for this run: the page shows it, the file cannot change it
+            "overrides": {k: str(v) for k, v in running.overrides.items() if k in ("mode", "serial_port", "scene")},
+            "choices": {
+                "models": MODELS,
+                "efforts": EFFORTS,
+                "scenes": {k: v["title"] for k, v in SCENES.items()},
+                "joints": settings.ARM_JOINTS,
+                "calibrations": settings.calibration_names(),
+                "max_grip_force": settings.MAX_GRIP_FORCE,
+            },
+        }
+
+    @app.get("/api/config")
+    async def get_config():
+        return config_state()
+
+    @app.put("/api/config")
+    async def put_config(body: dict):
+        try:
+            values = await asyncio.to_thread(settings.save, ctx.cfg.path, body.get("values") or {})
+        except ConfigError as e:
+            raise HTTPException(400, str(e)) from None
+        except OSError as e:
+            raise HTTPException(500, f"config.toml could not be written: {e}") from None
+        return config_state(values)
+
+    @app.get("/api/config/ports")
+    async def config_ports():
+        try:
+            saved = settings.read(ctx.cfg.path)["real"]["port"]
+        except (ConfigError, ValueError):
+            saved = ""
+        return {"ports": await asyncio.to_thread(settings.list_ports, saved)}
+
+    @app.post("/api/config/cameras")
+    async def config_cameras():
+        """Look for cameras: opens every camera index of the computer for a moment (the system may ask for permission).
+
+        Runs on the main thread for the sake of that question, so nothing may be moving meanwhile: STOP would be late.
+        """
+        require_idle()
+        if ctx.robot.busy:
+            raise HTTPException(409, "The arm is moving. Wait until it has stopped.")
+        return {"cameras": settings.detect_cameras(ctx.backend)}
 
     @app.get("/api/state")
     async def state():
@@ -280,7 +457,7 @@ def create_app(cfg: Config) -> FastAPI:
     @app.post("/api/task")
     async def task(body: dict):
         prompt = str(body.get("prompt", "")).strip()
-        model, effort = body.get("model") or cfg.model, body.get("effort") or cfg.effort
+        model, effort = body.get("model") or ctx.cfg.model, body.get("effort") or ctx.cfg.effort
         if not prompt:
             raise HTTPException(400, "Please enter a task.")
         if model not in MODELS or effort not in EFFORTS:
@@ -311,14 +488,14 @@ def create_app(cfg: Config) -> FastAPI:
 
     def require_chess() -> None:
         if not ctx.chess_available:
-            hint = "Load the scene “Chess board” first." if cfg.mode == "sim" else "Set enabled = true under [chess] in config.toml."
+            hint = "Load the scene “Chess board” first." if ctx.cfg.mode == "sim" else "Set enabled = true under [chess] in config.toml."
             raise HTTPException(409, f"Chess is not set up. {hint}")
 
     def claude_to_move(body: dict, human_san: str | None) -> None:
         """Start Claude's turn. Raises RuntimeError if it cannot start (STOP active, task running)."""
-        model, effort = body.get("model") or cfg.model, body.get("effort") or cfg.effort
+        model, effort = body.get("model") or ctx.cfg.model, body.get("effort") or ctx.cfg.effort
         if model not in MODELS or effort not in EFFORTS:
-            model, effort = cfg.model, cfg.effort
+            model, effort = ctx.cfg.model, ctx.cfg.effort
         said = f"I played {human_san}." if human_san else "Your move."
         prompt = (
             f"[Chess] {'The human played ' + human_san + '.' if human_san else 'It is your move.'}\n{ctx.chess.describe()}\n"
@@ -385,7 +562,7 @@ def create_app(cfg: Config) -> FastAPI:
 
         def go():
             ctx.robot.gripper(0.0)
-            z = cfg.limits.table_z
+            z = ctx.cfg.limits.table_z
             ctx.robot.move_to(x, y, z + 0.07, pitch=90, roll=0, speed=0.8)
             ctx.robot.move_to(x, y, z + 0.022, pitch=90, roll=0, speed=0.5, linear=True)
             return ctx.robot.kin.tip(ctx.robot.joints())
@@ -408,7 +585,7 @@ def create_app(cfg: Config) -> FastAPI:
         if cam not in ctx.backend.camera_names:
             raise HTTPException(404, f"unknown camera {cam}")
         try:
-            return ctx.calibration.solve_projection(cam, body.get("points", []), cfg.limits.table_z)
+            return ctx.calibration.solve_projection(cam, body.get("points", []), ctx.cfg.limits.table_z)
         except (ValueError, np.linalg.LinAlgError) as e:
             raise HTTPException(400, str(e)) from None
 
@@ -428,9 +605,9 @@ def create_app(cfg: Config) -> FastAPI:
     # ------------------------------------------------------------------ live events
     @app.websocket("/ws")
     async def ws(socket: WebSocket):
-        host = (socket.headers.get("host") or "").rsplit(":", 1)[0].strip("[]")
+        client = (socket.headers.get("host") or "").rsplit(":", 1)[0].strip("[]")
         origin = socket.headers.get("origin")
-        if cfg.host in LOCAL_HOSTS and (host not in LOCAL_HOSTS or (origin and urlparse(origin).hostname not in LOCAL_HOSTS)):
+        if host in LOCAL_HOSTS and (client not in LOCAL_HOSTS or (origin and urlparse(origin).hostname not in LOCAL_HOSTS)):
             await socket.close(code=1008)
             return
         await socket.accept()

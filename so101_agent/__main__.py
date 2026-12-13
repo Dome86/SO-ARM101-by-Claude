@@ -14,8 +14,8 @@ def main() -> None:
     for p in (parser, run):
         p.add_argument("--config", type=Path, default=None, help="path to config.toml (default: ./config.toml)")
         mode = p.add_mutually_exclusive_group()
-        mode.add_argument("--sim", action="store_const", const="sim", dest="mode", help="simulation")
-        mode.add_argument("--real", action="store_const", const="real", dest="mode", help="real arm")
+        mode.add_argument("--sim", action="store_const", const="sim", dest="mode", help="start in the simulation (the switch in the app changes over later)")
+        mode.add_argument("--real", action="store_const", const="real", dest="mode", help="start on the real arm")
         p.add_argument("--port", dest="serial_port", default=None, help="serial port of the arm, e.g. /dev/tty.wchusbserial...")
         p.add_argument("--http-port", type=int, default=None, help="port of the web interface (default 8101)")
         p.add_argument("--scene", default=None, help="simulation scene")
@@ -55,10 +55,13 @@ def main() -> None:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     import uvicorn
 
-    from .config import load_config
+    from .config import ConfigError, load_config
     from .server import create_app
 
-    cfg = load_config(args.config, mode=args.mode, serial_port=args.serial_port, port=args.http_port, scene=args.scene)
+    try:
+        cfg = load_config(args.config, mode=args.mode, serial_port=args.serial_port, port=args.http_port, scene=args.scene)
+    except ConfigError as e:
+        raise SystemExit(str(e)) from None
     where = "SIMULATION" if cfg.mode == "sim" else f"REAL ARM on {cfg.serial_port}"
     print(f"\n  SO-101 Claude Agent - {where}\n  Web interface: http://{cfg.host}:{cfg.port}\n")
     uvicorn.run(create_app(cfg), host=cfg.host, port=cfg.port, log_level="warning")

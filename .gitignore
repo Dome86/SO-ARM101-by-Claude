@@ -6,6 +6,8 @@ __pycache__/
 .DS_Store
 # local settings and runtime data (camera calibration, test images, agent working directory)
 config.toml
+config.toml.bak
+config.toml.tmp
 data/
 calibration/
 .claude/

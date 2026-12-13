@@ -20,13 +20,20 @@
   button.primary { background: var(--accent); border-color: var(--accent); color: #1a1310; font-weight: 600; }
   button.on { background: #1f3a2e; border-color: var(--ok); color: var(--ok); }
   select { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+  input[type=text], input[type=number] { font: inherit; color: inherit; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; min-width: 0; width: 100%; outline: none; }
+  input:focus, select:focus { border-color: var(--accent); }
 
   header { display: flex; align-items: center; gap: 14px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
   header h1 { font-size: 16px; margin: 0; font-weight: 650; letter-spacing: .2px; }
-  .badge { font-size: 11px; font-weight: 700; letter-spacing: .8px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); }
-  .badge.sim { color: #7cb7ff; border-color: #2c4a70; background: #16233a; }
-  .badge.real { color: var(--warn); border-color: #6b5320; background: #33290f; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--danger); }
+  /* two-way switches in the header: the page (Control / Configuration) and what the app drives (Simulation / Real arm) */
+  .seg { display: flex; gap: 2px; background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 2px; }
+  .seg button { border: 0; background: none; padding: 5px 12px; border-radius: 7px; color: var(--muted); font-weight: 600; font-size: 13px; white-space: nowrap; }
+  .seg button:hover:not(:disabled):not(.sel) { color: var(--text); }
+  .seg button.sel { background: var(--panel2); color: var(--text); }
+  #modesw button.sel[data-mode=sim] { color: #7cb7ff; background: #16233a; box-shadow: inset 0 0 0 1px #2c4a70; }
+  #modesw button.sel[data-mode=real] { color: var(--warn); background: #33290f; box-shadow: inset 0 0 0 1px #6b5320; }
+  #modesw.busy { opacity: .6; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--danger); flex: none; }
   .dot.live { background: var(--ok); }
   .grow { flex: 1; }
   #stop { background: var(--danger); border: 0; color: #fff; font-weight: 800; font-size: 17px; letter-spacing: 1.5px; padding: 11px 34px; border-radius: 10px; box-shadow: 0 0 0 3px #e5484d33; }
@@ -104,6 +111,39 @@
   body.running .working { display: inline; }
   .hint { color: var(--muted); font-size: 12px; }
 
+  /* configuration page */
+  #config { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .cfgbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  .cfgbar .what { flex: 1 1 260px; min-width: 0; }
+  #cfgmsg.bad { color: #ffb4b6; }
+  #cfgmsg.good { color: var(--ok); }
+  .cfgbody { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px 20px; }
+  .cfggrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; max-width: 1280px; margin: 0 auto; }
+  .cfggrid .card.wide { grid-column: 1 / -1; }
+  .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+  .fields.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field.two { grid-column: span 2; }
+  .field > span { font-size: 12px; color: var(--muted); }
+  .field select { width: 100%; }
+  .card p.hint { margin: 8px 0 0; }
+  .card h2 + p.hint { margin: -2px 0 10px; }
+  table.cfg { width: 100%; border-collapse: collapse; }
+  table.cfg th { text-align: left; font-size: 12px; font-weight: 500; color: var(--muted); padding: 0 6px 4px 0; white-space: nowrap; }
+  table.cfg td { padding: 3px 6px 3px 0; }
+  table.cfg td:last-child, table.cfg th:last-child { padding-right: 0; }
+  table.cfg td:first-child span { white-space: nowrap; }
+  table.cfg button { padding: 5px 9px; }
+  .found { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+  .found figure { margin: 0; width: 200px; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .found img { width: 100%; display: block; background: #0a0b0d; aspect-ratio: 4 / 3; object-fit: contain; }
+  .found figcaption { padding: 6px 8px; font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
+  .found figcaption .row { gap: 4px; }
+  .found button { padding: 3px 8px; font-size: 12px; }
+  #askdlg { width: min(520px, 94vw); }
+  #askdlg h3 { margin: 0 0 8px; }
+  #askdlg p { margin: 0 0 14px; color: var(--muted); white-space: pre-wrap; }
+
   dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 16px; max-width: min(960px, 94vw); }
   dialog::backdrop { background: #000a; }
   #lightbox img { max-width: 90vw; max-height: 84vh; display: block; }
@@ -129,20 +169,31 @@
     .left { border-right: 0; border-bottom: 1px solid var(--line); overflow: visible; }
     .camwrap { flex: none; height: 62vw; }
     .right { height: 80vh; }
+    header { flex-wrap: wrap; gap: 10px; }
+    .cfggrid { grid-template-columns: minmax(0, 1fr); }
+    .fields.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #stop { padding: 9px 22px; }
   }
 </style>
 </head>
 <body>
 <header>
   <h1>SO-101 · Claude</h1>
-  <span id="mode" class="badge">…</span>
+  <div class="seg" id="tabs" role="tablist">
+    <button role="tab" data-tab="control" class="sel" aria-selected="true">Control</button>
+    <button role="tab" data-tab="config" aria-selected="false">Configuration</button>
+  </div>
+  <div class="seg" id="modesw" role="radiogroup" aria-label="What the app drives">
+    <button role="radio" data-mode="sim" aria-checked="false" title="Drive the simulated arm">Simulation</button>
+    <button role="radio" data-mode="real" aria-checked="false" title="Connect to the real arm (its motors stay off until you switch them on)">Real arm</button>
+  </div>
   <span class="dot" id="conn" title="Connection to the app"></span>
   <span class="grow"></span>
   <button id="release" title="Clear STOP so the arm may move again">Release STOP</button>
   <button id="stop" title="Abort the motion immediately (Esc)">STOP</button>
 </header>
 
-<main>
+<main id="control">
   <section class="left">
     <div class="camwrap"><div class="cams" id="cams"></div></div>
 
@@ -225,7 +276,110 @@
   </section>
 </main>
 
+<section id="config" hidden>
+  <div class="cfgbar">
+    <div class="what">
+      <b>Configuration</b> <span class="hint" id="cfgfile"></span>
+      <div class="hint">Saved settings take effect when the app connects again: with “Save and reconnect”, with the Simulation / Real arm switch, or at the next start.</div>
+    </div>
+    <span class="hint" id="cfgmsg"></span>
+    <button id="cfgdiscard" disabled>Discard changes</button>
+    <button id="cfgsave" disabled>Save</button>
+    <button id="cfgapply" class="primary" title="Save, then connect again with the new settings. The motors must be off.">Save and reconnect</button>
+  </div>
+  <div class="cfgbody">
+    <div class="msg error" id="cfgproblem" hidden style="margin-bottom:12px"></div>
+    <div class="cfggrid" id="cfgform">
+      <div class="card">
+        <h2>Arm · USB port</h2>
+        <div class="fields">
+          <label class="field two"><span>Serial port of the arm</span><select id="c_port"></select></label>
+          <label class="field two" id="c_port_manual_wrap" hidden><span>Port name</span><input type="text" id="c_port_manual" placeholder="/dev/tty.usbmodem… or COM3" spellcheck="false" autocomplete="off"></label>
+          <label class="field"><span>Calibration name</span><input type="text" id="c_robot_id" list="c_robot_ids" spellcheck="false" autocomplete="off"><datalist id="c_robot_ids"></datalist></label>
+          <label class="field" title="An arm left stretched out with the motors on is folded back after this time. 0 = never."><span>Park when idle (s)</span><input type="number" id="c_auto_park_s" min="0" step="5"></label>
+        </div>
+        <div class="row" style="margin-top:10px"><button id="c_port_scan">Look for ports</button><span class="hint" id="c_port_status"></span></div>
+        <p class="hint">Only USB serial adapters are listed. The calibration name is the one given to <code>lerobot-calibrate --robot.id=…</code>.</p>
+      </div>
+
+      <div class="card">
+        <h2>Start-up · Claude</h2>
+        <div class="fields">
+          <label class="field" title="What the app opens when it is started without --sim or --real"><span>Start in</span><select id="c_mode"><option value="sim">Simulation</option><option value="real">Real arm</option></select></label>
+          <label class="field"><span>Simulation scene</span><select id="c_scene"></select></label>
+          <label class="field"><span>Model</span><select id="c_model"></select></label>
+          <label class="field"><span>Thinking effort</span><select id="c_effort"></select></label>
+        </div>
+        <p class="hint" id="c_overrides" hidden></p>
+      </div>
+
+      <div class="card wide">
+        <h2>Cameras of the real arm</h2>
+        <p class="hint">A fixed camera that looks at the table (for example “top”) is needed for precise grasping; a camera on the gripper must be called “wrist”. The first one is the large view.</p>
+        <table class="cfg" id="c_cams">
+          <thead><tr><th style="width:26%">Name</th><th style="width:12%">Index</th><th style="width:18%">Width</th><th style="width:18%">Height</th><th style="width:14%">Rotation</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div class="row" style="margin-top:10px">
+          <button id="c_cam_add">Add camera</button>
+          <button id="c_cam_detect" title="Opens every camera of this computer for a moment and shows a picture of each">Look for cameras</button>
+          <span class="hint" id="c_cam_status"></span>
+        </div>
+        <div class="found" id="c_cam_found"></div>
+        <p class="hint">After moving a camera or changing its picture size, calibrate it again on the Control page.</p>
+      </div>
+
+      <div class="card">
+        <h2>Joints of the real arm</h2>
+        <p class="hint">Degrees. The correction is added to what the arm reports, where the digital twin deviates. Limits can only narrow the range from LeRobot's calibration; empty = no extra limit.</p>
+        <table class="cfg" id="c_joints">
+          <thead><tr><th>Joint</th><th>Correction</th><th>Min</th><th>Max</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Motion limits</h2>
+        <div class="fields">
+          <label class="field" title="Peak joint speed. For first trials on the real arm about 40."><span>Top speed (°/s)</span><input type="number" id="c_max_speed" min="5" max="180" step="5"></label>
+          <label class="field" title="Height of the table surface relative to the underside of the robot base"><span>Table height (m)</span><input type="number" id="c_table_z" step="0.001"></label>
+          <label class="field" title="Fraction of the gripper motor's force used unless a task says otherwise"><span id="c_grip_label">Grip force</span><input type="number" id="c_grip" min="0.05" step="0.05"></label>
+        </div>
+        <div class="fields four" style="margin-top:10px">
+          <label class="field"><span>Workspace x from (m)</span><input type="number" id="c_box_x0" step="0.01"></label>
+          <label class="field"><span>x to (m)</span><input type="number" id="c_box_x1" step="0.01"></label>
+          <label class="field"><span>y from (m)</span><input type="number" id="c_box_y0" step="0.01"></label>
+          <label class="field"><span>y to (m)</span><input type="number" id="c_box_y1" step="0.01"></label>
+        </div>
+        <p class="hint">x points forward from the middle of the base, y to the left. The gripper point may not leave this area.</p>
+      </div>
+
+      <div class="card wide">
+        <h2>Chess on the real arm</h2>
+        <div class="fields">
+          <label class="chk" style="align-self:end;padding-bottom:7px"><input type="checkbox" id="c_chess_enabled"> Board in place</label>
+          <label class="field" title="Side of one square. About 30 mm is what the SO-101 can handle."><span>Square (m)</span><input type="number" id="c_chess_square" step="0.001"></label>
+          <label class="field" title="From the middle of the base to the nearest edge of the playing area"><span>Board distance (m)</span><input type="number" id="c_chess_x0" step="0.001"></label>
+          <label class="field" title="0 = straight in front of the base"><span>Centre line y (m)</span><input type="number" id="c_chess_y0" step="0.001"></label>
+          <label class="field" title="Height of the playing surface above the table"><span>Board thickness (m)</span><input type="number" id="c_chess_surface_z" step="0.001"></label>
+          <label class="field" title="Thickness of a piece where the gripper holds it, 8 mm below its top"><span>Piece thickness (m)</span><input type="number" id="c_chess_piece" step="0.001"></label>
+          <label class="field"><span>Capture box x (m)</span><input type="number" id="c_chess_bin_x" step="0.005"></label>
+          <label class="field"><span>Capture box y (m)</span><input type="number" id="c_chess_bin_y" step="0.005"></label>
+          <label class="field" title="Calibrated camera that looks at the board from above"><span>Camera</span><input type="text" id="c_chess_camera" spellcheck="false" autocomplete="off"></label>
+        </div>
+        <p class="hint">The heights of the pieces are set under <code>[chess] heights</code> in the file. In the simulation, chess needs none of this: load the scene “Chess board”.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
 <dialog id="lightbox"><img alt=""></dialog>
+
+<dialog id="askdlg">
+  <h3 id="asktitle"></h3>
+  <p id="asktext"></p>
+  <div class="row"><span class="grow"></span><button id="askcancel">Cancel</button><button id="askok" class="primary">OK</button></div>
+</dialog>
 
 <dialog id="caldlg">
   <h3 style="margin:0 0 4px">Calibrate camera “<span id="calname"></span>”</h3>
@@ -320,6 +474,7 @@ function handle(ev) {
     case 'result': addResult(ev); break;
     case 'status': setRunning(ev.running); break;
     case 'reset': log.replaceChildren(el('div', 'msg info', 'New conversation started.')); openTools = []; break;
+    case 'mode': log.replaceChildren(); openTools = []; setRunning(false); loadInfo().catch(() => {}); break;
     case 'state': setState(ev); break;
   }
 }
@@ -403,12 +558,15 @@ function setChess(c) {
 
 // ---------------------------------------------------------------- cameras
 const CAM_LABELS = { top: 'Top view', side: 'Side', wrist: 'Gripper', front: 'Front', twin: 'Digital twin' };
+let camRun = 0;  // rises whenever the set of cameras is rebuilt; the refresh loops of the old ones then end
 function startCamera(name) {
+  const run = camRun;
   const box = el('div', 'cam'); const img = el('img'); img.alt = 'Camera ' + name;
   const label = el('div', 'label', CAM_LABELS[name] || name); label.append(' ', el('small', null, name));
   box.append(img, label); $('cams').append(box);
   const next = () => {
-    if (document.hidden) return setTimeout(next, 500);
+    if (run !== camRun) return;
+    if (document.hidden || $('control').hidden) return setTimeout(next, 500);
     const probe = new Image();
     probe.onload = () => { img.src = probe.src; setTimeout(next, 160); };
     probe.onerror = () => setTimeout(next, 1500);
@@ -479,26 +637,265 @@ $('calsolve').onclick = act(async () => {
 });
 $('calclear').onclick = act(async () => { await api(`/api/calibration/${$('calcam').value}`, undefined, 'DELETE'); await calRefresh(); });
 
+// ---------------------------------------------------------------- questions and notices
+function ask(title, text, okLabel, cancelLabel) {
+  return new Promise((resolve) => {
+    const d = $('askdlg');
+    $('asktitle').textContent = title; $('asktext').textContent = text;
+    $('askok').textContent = okLabel || 'OK';
+    $('askcancel').textContent = cancelLabel || 'Cancel'; $('askcancel').hidden = cancelLabel === null;
+    d.returnValue = '';
+    $('askok').onclick = () => d.close('ok'); $('askcancel').onclick = () => d.close('');
+    d.onclose = () => resolve(d.returnValue === 'ok');
+    d.showModal();
+  });
+}
+const tell = (title, text) => ask(title, text, 'Close', null);
+
+// ---------------------------------------------------------------- simulation <-> real arm
+const MODE_NAMES = { sim: 'the simulation', real: 'the real arm' };
+let switching = false;
+function setSwitching(on, target) {
+  switching = on; $('modesw').classList.toggle('busy', on);
+  for (const b of $('modesw').children) {
+    b.disabled = on;
+    b.textContent = on && b.dataset.mode === target ? 'Connecting …' : (b.dataset.mode === 'sim' ? 'Simulation' : 'Real arm');
+  }
+}
+async function switchMode(mode, confirmed) {
+  if (switching || !info) return false;
+  if (!confirmed) {
+    if (mode === info.mode) return false;
+    const text = mode === 'real'
+      ? 'The app connects to the arm and its cameras as set on the Configuration page. The motors stay off until you press “Motors on”.\n\nThe conversation with Claude starts anew.'
+      : (info.mode === 'real' ? 'The app lets go of the real arm (its motors must be off) and opens the simulation.' : 'The simulation is opened.') + '\n\nThe conversation with Claude starts anew.';
+    if (!await ask(`Switch to ${MODE_NAMES[mode]}?`, text, mode === 'real' ? 'Connect to the arm' : 'Open the simulation')) return false;
+  }
+  setSwitching(true, mode);
+  let ok = true;
+  try { await api('/api/mode', { mode }); }
+  catch (e) { ok = false; await loadInfo().catch(() => {}); setSwitching(false); await tell(mode === info.mode ? 'Reconnecting did not work' : `Could not switch to ${MODE_NAMES[mode]}`, e.message); }
+  finally { setSwitching(false); }
+  if (ok) await loadInfo();
+  return ok;
+}
+for (const b of $('modesw').children) b.onclick = () => switchMode(b.dataset.mode);
+
+// ---------------------------------------------------------------- pages
+function showTab(name) {
+  for (const b of $('tabs').children) { const on = b.dataset.tab === name; b.classList.toggle('sel', on); b.setAttribute('aria-selected', on); }
+  $('control').hidden = name !== 'control'; $('config').hidden = name !== 'config';
+  history.replaceState(null, '', name === 'config' ? '#config' : location.pathname);
+  if (name === 'config' && !cfgDirty()) cfgLoad();
+  if (name === 'control') scroll();
+}
+for (const b of $('tabs').children) b.onclick = () => showTab(b.dataset.tab);
+
+// ---------------------------------------------------------------- configuration
+let cfg = null, cfgSaved = null;   // what the server sent; the values as last loaded or saved (JSON)
+const JOINT_LABELS = { shoulder_pan: 'Shoulder pan', shoulder_lift: 'Shoulder lift', elbow_flex: 'Elbow', wrist_flex: 'Wrist flex', wrist_roll: 'Wrist roll', gripper: 'Gripper' };
+const numberOf = (input) => { const v = input.value.trim(); return v === '' ? null : Number(v); };
+const setNum = (id, v) => { $(id).value = v == null ? '' : +Number(v).toFixed(6); };
+function numInput(value, attrs) { const i = el('input'); i.type = 'number'; Object.assign(i, attrs || {}); i.value = value == null ? '' : +Number(value).toFixed(6); return i; }
+
+function cfgMsg(text, kind) { $('cfgmsg').textContent = text || ''; $('cfgmsg').className = 'hint ' + (kind || ''); }
+function cfgDirty() { return cfgSaved != null && JSON.stringify(cfgCollect()) !== cfgSaved; }
+function cfgMark() {
+  const dirty = cfgDirty();
+  $('cfgsave').disabled = !dirty; $('cfgdiscard').disabled = !dirty;
+  if (dirty) cfgMsg('Unsaved changes'); else if ($('cfgmsg').textContent === 'Unsaved changes') cfgMsg('');
+  cfgPortStatus();
+}
+function camRow(name, cam) {
+  const tr = el('tr');
+  const n = el('input'); n.type = 'text'; n.value = name; n.spellcheck = false; n.autocomplete = 'off'; n.className = 'cname';
+  const rot = el('select'); for (const r of [0, 90, 180, 270]) rot.append(new Option(r + '°', r, false, r === (cam.rotate || 0))); rot.className = 'crot'; rot.style.width = '100%';
+  const del = el('button', null, 'Remove'); del.type = 'button'; del.onclick = () => { tr.remove(); cfgMark(); };
+  const cells = [n, numInput(cam.index, { min: 0, max: 15, step: 1, className: 'cindex' }), numInput(cam.width, { min: 160, step: 1, className: 'cwidth' }), numInput(cam.height, { min: 120, step: 1, className: 'cheight' }), rot, del];
+  for (const c of cells) { const td = el('td'); td.append(c); tr.append(td); }
+  return tr;
+}
+function cfgPorts(ports, selected) {
+  const sel = $('c_port'); sel.replaceChildren();
+  let found = false;
+  for (const p of ports.filter((p) => p.usb || p.device === selected)) {
+    sel.append(new Option(p.device + (p.connected ? (p.label ? ` – ${p.label}` : '') : ' – not connected'), p.device, false, p.device === selected));
+    found = found || p.device === selected;
+  }
+  if (selected && !found) sel.append(new Option(selected + ' – not connected', selected, false, true));
+  sel.append(new Option(selected || sel.options.length ? 'Enter a name …' : 'No USB serial adapter found – enter a name …', '__manual', false, !selected && !sel.options.length));
+  sel.dataset.connected = JSON.stringify(ports.filter((p) => p.connected).map((p) => p.device));
+  $('c_port_manual_wrap').hidden = sel.value !== '__manual';
+  cfgPortStatus();
+}
+function cfgPort() { return $('c_port').value === '__manual' ? $('c_port_manual').value.trim() : $('c_port').value; }
+function cfgPortStatus() {
+  const port = cfgPort(), connected = JSON.parse($('c_port').dataset.connected || '[]');
+  const s = $('c_port_status');
+  if (!port) { s.textContent = 'No port chosen: plug in the arm and press “Look for ports”.'; s.className = 'hint warn'; }
+  else if (connected.includes(port)) { s.textContent = 'This port is connected.'; s.className = 'hint'; }
+  else { s.textContent = 'Nothing is connected on this port right now.'; s.className = 'hint warn'; }
+}
+function cfgFill(c) {
+  cfg = c;
+  $('cfgfile').textContent = c.exists ? `· ${c.file}` : `· ${c.file} (not there yet: the first save creates it)`;
+  $('cfgfile').title = c.folder;
+  $('cfgproblem').hidden = !c.problem; $('cfgproblem').textContent = c.problem ? `${c.file} cannot be used as it is: ${c.problem}\nCorrect the file in a text editor, then open this page again.` : '';
+  $('cfgform').hidden = !!c.problem; $('cfgsave').hidden = $('cfgapply').hidden = $('cfgdiscard').hidden = !!c.problem;
+  if (c.problem) { cfgSaved = null; return; }
+  const v = c.values, ch = c.choices;
+  const fill = (id, entries, value) => { $(id).replaceChildren(); for (const [k, t] of entries) $(id).append(new Option(t, k, false, k === value)); };
+  $('c_mode').value = v.mode;
+  fill('c_scene', Object.entries(ch.scenes), v.sim.scene);
+  fill('c_model', Object.entries(ch.models), v.agent.model);
+  fill('c_effort', ch.efforts.map((e) => [e, e]), v.agent.effort);
+  $('c_robot_id').value = v.real.robot_id;
+  $('c_robot_ids').replaceChildren(...ch.calibrations.map((n) => new Option(n, n)));
+  setNum('c_auto_park_s', v.real.auto_park_s);
+  $('c_port_manual').value = '';
+  cfgPorts([], v.real.port);
+  const cams = $('c_cams').tBodies[0]; cams.replaceChildren();
+  for (const [name, cam] of Object.entries(v.real.cameras)) cams.append(camRow(name, cam));
+  $('c_cam_found').replaceChildren(); $('c_cam_status').textContent = '';
+  const joints = $('c_joints').tBodies[0]; joints.replaceChildren();
+  for (const j of [...ch.joints, 'gripper']) {
+    const tr = el('tr'); tr.dataset.joint = j;
+    const lim = v.real.limits_deg[j] || [null, null], limited = ch.joints.includes(j);
+    const cells = [el('span', null, JOINT_LABELS[j] || j), numInput(v.real.offsets_deg[j] || 0, { step: 0.5, className: 'joff' }),
+      limited ? numInput(lim[0], { step: 1, className: 'jmin', placeholder: '–' }) : el('span', 'hint', '–'), limited ? numInput(lim[1], { step: 1, className: 'jmax', placeholder: '–' }) : el('span', 'hint', '–')];
+    for (const c of cells) { const td = el('td'); td.append(c); tr.append(td); }
+    joints.append(tr);
+  }
+  $('c_grip_label').textContent = `Grip force (0.05–${ch.max_grip_force})`; $('c_grip').max = ch.max_grip_force;
+  setNum('c_max_speed', v.limits.max_speed_deg_s); setNum('c_table_z', v.limits.table_z); setNum('c_grip', v.limits.default_grip_force);
+  setNum('c_box_x0', v.limits.box.x[0]); setNum('c_box_x1', v.limits.box.x[1]); setNum('c_box_y0', v.limits.box.y[0]); setNum('c_box_y1', v.limits.box.y[1]);
+  $('c_chess_enabled').checked = v.chess.enabled;
+  setNum('c_chess_square', v.chess.square); setNum('c_chess_x0', v.chess.x0); setNum('c_chess_y0', v.chess.y0); setNum('c_chess_surface_z', v.chess.surface_z);
+  setNum('c_chess_piece', v.chess.piece_diameter); setNum('c_chess_bin_x', v.chess.bin[0]); setNum('c_chess_bin_y', v.chess.bin[1]); $('c_chess_camera').value = v.chess.camera;
+  const notes = [];
+  if (c.overrides.serial_port) notes.push(`This run was started with --port ${c.overrides.serial_port}, which is used instead of the saved port until the app is started again.`);
+  if (c.overrides.scene) notes.push(`This run was started with --scene ${c.overrides.scene}.`);
+  $('c_overrides').hidden = !notes.length; $('c_overrides').textContent = notes.join(' ');
+  cfgSaved = JSON.stringify(cfgCollect());
+  cfgMark();
+}
+function cfgCollect() {
+  const cameras = {};
+  for (const tr of $('c_cams').tBodies[0].rows) {
+    let name = tr.querySelector('.cname').value.trim() || '(no name)';
+    while (name in cameras) name += ' (again)';   // the server refuses the name and says why
+    cameras[name] = { index: numberOf(tr.querySelector('.cindex')), width: numberOf(tr.querySelector('.cwidth')), height: numberOf(tr.querySelector('.cheight')), rotate: Number(tr.querySelector('.crot').value) };
+  }
+  const offsets = {}, limits = {};
+  for (const tr of $('c_joints').tBodies[0].rows) {
+    const off = numberOf(tr.querySelector('.joff')); if (off) offsets[tr.dataset.joint] = off;
+    const lo = tr.querySelector('.jmin'), hi = tr.querySelector('.jmax');
+    if (lo && (lo.value.trim() !== '' || hi.value.trim() !== '')) limits[tr.dataset.joint] = [numberOf(lo), numberOf(hi)];
+  }
+  const n = (id) => numberOf($(id));
+  return {
+    mode: $('c_mode').value,
+    agent: { model: $('c_model').value, effort: $('c_effort').value },
+    sim: { scene: $('c_scene').value },
+    real: { port: cfgPort(), robot_id: $('c_robot_id').value.trim(), auto_park_s: n('c_auto_park_s'), cameras, offsets_deg: offsets, limits_deg: limits },
+    limits: { max_speed_deg_s: n('c_max_speed'), table_z: n('c_table_z'), default_grip_force: n('c_grip'), box: { x: [n('c_box_x0'), n('c_box_x1')], y: [n('c_box_y0'), n('c_box_y1')] } },
+    chess: { enabled: $('c_chess_enabled').checked, square: n('c_chess_square'), x0: n('c_chess_x0'), y0: n('c_chess_y0'), surface_z: n('c_chess_surface_z'), piece_diameter: n('c_chess_piece'),
+      bin: [n('c_chess_bin_x'), n('c_chess_bin_y')], camera: $('c_chess_camera').value.trim() },
+  };
+}
+async function cfgScanPorts() {
+  const { ports } = await api('/api/config/ports');
+  const usb = ports.filter((p) => p.usb && p.connected);
+  cfgPorts(ports, cfgPort());
+  return usb.length;
+}
+async function cfgLoad() {
+  try { cfgFill(await api('/api/config')); await cfgScanPorts(); cfgSaved = JSON.stringify(cfgCollect()); cfgMark(); }
+  catch (e) { cfgMsg(e.message, 'bad'); }
+}
+async function cfgSave() {
+  if (!cfgDirty()) return true;
+  try {
+    const c = await api('/api/config', { values: cfgCollect() }, 'PUT');
+    const port = cfgPort(); cfgFill(c); await cfgScanPorts().catch(() => cfgPorts([], port));
+    cfgSaved = JSON.stringify(cfgCollect()); cfgMark();
+    cfgMsg(`Saved to ${c.file}.`, 'good');
+    return true;
+  } catch (e) { cfgMsg(e.message, 'bad'); return false; }
+}
+$('cfgform').addEventListener('input', cfgMark);
+$('cfgform').addEventListener('change', cfgMark);
+$('c_port').onchange = () => { $('c_port_manual_wrap').hidden = $('c_port').value !== '__manual'; if ($('c_port').value === '__manual') $('c_port_manual').focus(); cfgMark(); };
+$('c_port_scan').onclick = async () => {
+  try { const n = await cfgScanPorts(); cfgMark(); if (!n) { $('c_port_status').textContent = 'No USB serial adapter is connected. Check the arm’s USB cable and power supply.'; $('c_port_status').className = 'hint warn'; } }
+  catch (e) { cfgMsg(e.message, 'bad'); }
+};
+$('c_cam_add').onclick = () => {
+  const used = [...$('c_cams').tBodies[0].rows].map((tr) => numberOf(tr.querySelector('.cindex')));
+  let index = 0; while (used.includes(index)) index++;
+  const names = [...$('c_cams').tBodies[0].rows].map((tr) => tr.querySelector('.cname').value.trim());
+  const name = ['top', 'wrist', 'side'].find((x) => !names.includes(x)) || `camera${index}`;
+  $('c_cams').tBodies[0].append(camRow(name, { index, width: 640, height: 480, rotate: 0 })); cfgMark();
+};
+$('c_cam_detect').onclick = async () => {
+  const status = $('c_cam_status'), box = $('c_cam_found');
+  $('c_cam_detect').disabled = true; status.className = 'hint'; status.textContent = 'Looking … (a few seconds)'; box.replaceChildren();
+  try {
+    const { cameras } = await api('/api/config/cameras', {});
+    status.textContent = cameras.length ? `${cameras.length} camera(s) answered.` : 'No camera answered. On macOS, the program this app was started from needs camera access (System Settings › Privacy & Security › Camera).';
+    if (!cameras.length) status.className = 'hint warn';
+    for (const c of cameras) {
+      const fig = el('figure'), img = el('img'), cap = el('figcaption'), row = el('div', 'row');
+      if (c.image) img.src = 'data:image/jpeg;base64,' + c.image; img.alt = `Camera index ${c.index}`;
+      cap.append(el('b', null, `Index ${c.index}` + (c.width ? ` · ${c.width}×${c.height}` : ' · no picture')));
+      if (c.used_as) cap.append(el('span', 'hint', `in use as “${c.used_as}”`));
+      const rows = [...$('c_cams').tBodies[0].rows];
+      for (const tr of rows) {
+        const name = tr.querySelector('.cname').value.trim(); if (!name) continue;
+        const b = el('button', null, `Use as ${name}`); b.type = 'button';
+        b.onclick = () => { tr.querySelector('.cindex').value = c.index; cfgMark(); };
+        row.append(b);
+      }
+      const add = el('button', null, 'Add as new'); add.type = 'button';
+      add.onclick = () => { $('c_cams').tBodies[0].append(camRow(`camera${c.index}`, { index: c.index, width: c.width || 640, height: c.height || 480, rotate: 0 })); cfgMark(); };
+      row.append(add); cap.append(row); fig.append(img, cap); box.append(fig);
+    }
+  } catch (e) { status.textContent = e.message; status.className = 'hint warn'; }
+  finally { $('c_cam_detect').disabled = false; }
+};
+$('cfgdiscard').onclick = () => { cfgSaved = null; cfgMsg(''); cfgLoad(); };
+$('cfgsave').onclick = cfgSave;
+$('cfgapply').onclick = async () => {
+  if (!await cfgSave()) return;
+  if (await switchMode(info.mode, true)) cfgMsg(`Saved and connected again (${MODE_NAMES[info.mode]}).`, 'good');
+};
+window.addEventListener('beforeunload', (e) => { if (cfgDirty()) e.preventDefault(); });
+
 // ---------------------------------------------------------------- start
-(async () => {
+async function loadInfo() {
   info = await api('/api/info');
-  $('mode').textContent = info.mode === 'sim' ? 'SIMULATION' : 'REAL ARM';
-  $('mode').classList.add(info.mode);
+  for (const b of $('modesw').children) { const on = b.dataset.mode === info.mode; b.classList.toggle('sel', on); b.setAttribute('aria-checked', on); }
+  camRun++; $('cams').replaceChildren();
   info.cameras.forEach(startCamera);
   $('cams').style.setProperty('--others', Math.max(1, info.cameras.length - 1));
   $('cams').classList.toggle('solo', info.cameras.length < 2);
-  for (const [id, name] of Object.entries(info.models)) $('model').append(new Option(name, id, false, id === info.model));
-  for (const e of info.efforts) $('effort').append(new Option('Effort: ' + e, e, false, e === info.effort));
-  if (info.mode === 'sim') {
-    $('simcard').hidden = false;
-    for (const [id, title] of Object.entries(info.scenes)) $('scene').append(new Option(title, id, false, id === info.scene));
-  } else if (info.agent_cameras.length) {
-    $('calcard').hidden = false;
-    for (const c of info.agent_cameras.filter((c) => c !== 'wrist')) $('calcam').append(new Option(c, c));
-    calRefresh();
+  if (!$('model').options.length) {
+    for (const [id, name] of Object.entries(info.models)) $('model').append(new Option(name, id, false, id === info.model));
+    for (const e of info.efforts) $('effort').append(new Option('Effort: ' + e, e, false, e === info.effort));
   }
+  $('simcard').hidden = info.mode !== 'sim';
+  $('scene').replaceChildren();
+  for (const [id, title] of Object.entries(info.scenes)) $('scene').append(new Option(title, id, false, id === info.scene));
+  const fixed = info.agent_cameras.filter((c) => c !== 'wrist');
+  $('calcard').hidden = !(info.mode === 'real' && fixed.length);
+  $('calcam').replaceChildren(...fixed.map((c) => new Option(c, c)));
+  if (!$('calcard').hidden) calRefresh().catch(() => {});
   setState(await api('/api/state'));
+}
+(async () => {
+  await loadInfo();
   connect();
+  if (location.hash === '#config') showTab('config');
 })();
 </script>
 </body>

@@ -1,7 +1,8 @@
 # Copy this file to config.toml and adjust it.
 #   cp config.example.toml config.toml
+# The Configuration page of the app edits config.toml too (and creates it from this file on the first save).
 
-mode = "sim"          # "sim" = simulation, "real" = real arm (or pass --sim / --real at startup)
+mode = "sim"          # what the app opens: "sim" = simulation, "real" = real arm (or pass --sim / --real; the switch in the app changes over while it runs)
 host = "127.0.0.1"    # reachable from this computer only - leave as is
 port = 8101
 

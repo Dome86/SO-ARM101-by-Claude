@@ -36,6 +36,9 @@ python -m so101_agent --sim
 
 Then open <http://127.0.0.1:8101>, press **Motors on** and type a task.
 
+Started without `--sim` or `--real`, the app opens what `mode` in `config.toml` says (the simulation, unless you change
+it). Either way you can change over while it runs, with the **Simulation / Real arm** switch at the top.
+
 Without a LeRobot environment (simulation only): `python -m venv .venv && source .venv/bin/activate && pip install -e .`
 
 ## The interface
@@ -43,6 +46,8 @@ Without a LeRobot environment (simulation only): `python -m venv .venv && source
 | Area | What it does |
 |---|---|
 | **STOP** (or `Esc`) | Aborts the motion immediately and interrupts Claude. The arm holds its position. Nothing moves again until you press “Release STOP”. |
+| Simulation / Real arm | The switch next to the status light changes what the app drives, without a restart. Going to the real arm connects to it with the saved settings and leaves its motors off; leaving it is refused while its motors are on. If the arm does not answer, the app stays where it was and says why. Claude's conversation starts anew after a change. |
+| Control / Configuration | The two pages of the app. See [Configuration](#configuration). |
 | Camera views | Live images from all cameras, optionally with the table coordinate grid. On the real arm also the “digital twin”. |
 | Motors on/off | Switches the torque. “Off” moves the arm to the rest position first. |
 | Home / Rest position | Folds the arm back (clear view of the table) or parks it. |
@@ -50,6 +55,27 @@ Without a LeRobot environment (simulation only): `python -m venv .venv && source
 | Chess | Appears when a chess board is set up: the position, whose turn it is, “New game”. See [Playing chess](#playing-chess). |
 | Log | Everything Claude thinks, says and does: tool calls, the code it writes, camera images, errors. At the end: duration, time spent moving and cost. |
 | Model / Effort | Which Claude model does the work and how thoroughly it thinks. `medium` is a good start; `high` thinks considerably longer. |
+
+## Configuration
+
+![The Configuration page](docs/screenshot-config.png)
+
+Everything the app needs to know about your setup is in `config.toml`, and the **Configuration** page edits that file:
+
+- **Arm · USB port** – the serial port, chosen from the USB serial adapters that are plugged in (“Look for ports”),
+  the name of the LeRobot calibration, and after how long an idle, extended arm is folded back.
+- **Cameras** – name, index, picture size and rotation of each camera. “Look for cameras” opens every camera of the
+  computer for a moment and shows a picture of each, so you can tell which index is which and assign it with a click.
+- **Joints** – angle corrections and extra joint limits (see [First start on the real arm](#first-start-on-the-real-arm)).
+- **Motion limits** – top speed, table height, default grip force and the area the gripper may not leave.
+- **Chess on the real arm** – where the board lies and how big its squares and pieces are.
+- **Start-up · Claude** – whether the app opens the simulation or the real arm, the scene, and the default model and effort.
+
+“Save” writes the file; values that cannot work (two cameras on one index, a limit the wrong way round, …) are refused
+with the reason and nothing is written. The file is edited in place: your comments and everything the page does not show
+stay as they are, and the previous version is kept as `config.toml.bak`. Saved settings take effect when the app
+connects again – with “Save and reconnect”, with the Simulation / Real arm switch, or at the next start. You can still
+edit the file by hand; `config.example.toml` explains every entry.
 
 ## Playing chess
 
@@ -118,9 +144,11 @@ The cost shown is the API equivalent of the tokens used. With a subscription it 
 
 1. **Calibrate the arm** (if you have not done so yet) with `lerobot-calibrate`. The app uses this calibration
    (`~/.cache/huggingface/lerobot/calibration/robots/so_follower/<robot_id>.json`).
-2. `cp config.example.toml config.toml` and enter the serial port (`lerobot-find-port`) and the `robot_id` under `[real]`.
-3. Connect the **cameras**, find their indices with `python -m so101_agent cameras` (saves one test image each to
-   `data/camera_test/`) and enter them in `config.toml`. A good setup is
+2. Start the app (`python -m so101_agent`), open the **Configuration** page and choose the serial port and the name of
+   the calibration. (Or by hand: `cp config.example.toml config.toml` and enter the port from `lerobot-find-port` and
+   the `robot_id` under `[real]`.)
+3. Connect the **cameras** and add them on the same page: “Look for cameras” shows which index is which. (Or by hand:
+   `python -m so101_agent cameras` saves one test image per index to `data/camera_test/`.) A good setup is
    - a **fixed camera** looking at the table from above or at an angle (e.g. `top`) and
    - optionally a camera on the gripper, which must be named `wrist`.
 
@@ -132,7 +160,8 @@ The cost shown is the API equivalent of the tokens used. With a subscription it 
 
 The first time, go through these steps in order and keep a hand on the power supply:
 
-1. Put the arm in the rest position, plug it in and start `python -m so101_agent --real`. The motors stay **off** at first.
+1. Put the arm in the rest position, plug it in and start `python -m so101_agent --real` – or, with the app already
+   running, flip the switch at the top to **Real arm**. The motors stay **off** at first.
 2. **Check the digital twin:** move the arm by hand and compare it with the “Digital twin” image. Every joint
    must move in the same direction and about the same distance. Small deviations can be corrected with `[real.offsets_deg]`.
    If a joint turns the wrong way round, **do not continue** – the calibration then does not match the model.
@@ -177,6 +206,8 @@ A language model is controlling real motors. The app therefore limits what can h
 - **Limited speed** and smooth trajectories; motions the arm cannot follow (obstacle, overload) are aborted.
 - **No surprise at switch-on or switch-off:** connecting leaves the motors off, switching on holds the pose the arm is
   in, and before the motors go off the arm lowers the gripper to just above the table so that it does not drop.
+  Changing between simulation and real arm never moves anything: it is refused while Claude is working, while the
+  arm is moving and while the real arm's motors are on.
 - **Sag correction:** the servos stop a little short of the commanded angle under load (up to 14 mm at the gripper of
   the test arm). After each motion the app nudges the command until the measured angles match; it gives up and takes
   the nudge back when the joint does not respond, so it does not push against an obstacle.
@@ -273,7 +304,8 @@ python -m pytest
 
 The tests run without hardware and without Claude: kinematics, picking and placing in the simulation, STOP, blockage detection,
 camera conversion and calibration, the conversion of the real arm's servo values, the sag correction and the automatic
-parking on a simulated servo, the grip on rigid, yielding and lost objects on a simulated gripper, and chess (moves, captures, castling, recognising the human's move with the camera).
+parking on a simulated servo, the grip on rigid, yielding and lost objects on a simulated gripper, chess (moves, captures, castling, recognising the human's move with the camera),
+and the Configuration page and the change between simulation and real arm (with a stand-in for the arm).
 They take about four minutes.
 
 ## Licence of the robot models
