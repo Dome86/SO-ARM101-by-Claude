@@ -186,6 +186,8 @@ A language model is controlling real motors. The app therefore limits what can h
 - Claude has **only the robot tools**: no shell and no file access through Claude Code. The `run_python` tool does, however,
   run Python code written by Claude inside the app's process (for image processing and sequences of steps). The app
   therefore listens only on `127.0.0.1` and rejects requests from other websites. Do not expose it to the network.
+- It uses your Claude Code login, but none of your Claude Code settings, skills or project notes ("auto memory"): the
+  robot's conversation starts from the app's own instructions only.
 
 This is no substitute for supervision: stay with the real arm, keep the workspace clear and the power supply within reach.
 

@@ -71,7 +71,8 @@
   .warn { color: var(--warn); }
   label.chk { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; }
 
-  #log { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+  #log { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+  #log > * { flex-shrink: 0; }  /* a long log scrolls; its entries are not squeezed to fit */
   .empty { margin: auto; text-align: center; color: var(--muted); max-width: 420px; }
   .empty b { color: var(--text); }
   .msg { max-width: 100%; }

@@ -127,6 +127,9 @@ class AgentSession:
             strict_mcp_config=True,
             setting_sources=[],
             skills=[],
+            # Claude Code keeps notes per project ("auto memory") and would load the ones of whoever
+            # works on this folder with it. They have no business in the robot's conversation.
+            env={"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"},
             cwd=str(workdir.resolve()),
             max_turns=400,
             resume=self._session_id,
