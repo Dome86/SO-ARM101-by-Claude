@@ -24,8 +24,8 @@ It is modelled on the video [“Can Agent Control a Real Robot Arm?”](https://
 Requirements: Python ≥ 3.11 and a Claude login (see [Claude access](#claude-access)).
 
 ```bash
-git clone https://github.com/Dome86/so101-claude-agent.git
-cd so101-claude-agent
+git clone https://github.com/Dome86/SO-ARM101-by-Claude.git
+cd SO-ARM101-by-Claude
 
 # easiest in your existing LeRobot environment:
 conda activate lerobot
