@@ -520,12 +520,15 @@ class Robot:
     def _trim_to(self, goal: np.ndarray) -> float:
         """Nudge the command until the arm really is at `goal`; returns the largest joint error left (rad).
 
-        Only an error that gives way is corrected. If the arm does not follow two nudges in a row it is
-        resting against something (the table, an object): the nudges are taken back, never piled up.
+        Only an error that gives way is corrected. If the arm does not follow two nudges in a row that
+        push harder, it is resting against something (the table, an object): those nudges are taken back,
+        never piled up. Nudges that take an earlier correction back are always allowed - a joint that
+        carries less load than at the previous target needs less of it, and often gives way only slowly.
         """
         stall = math.radians(self.limits.stall_deg)
         accepted = self._trim.copy()  # the last trim the arm responded to
         before: np.ndarray | None = None
+        pushed = False  # did the last nudge push harder on the joint that was furthest off?
         misses, err = 0, math.inf
         for _ in range(14):
             time.sleep(0.12)
@@ -535,7 +538,7 @@ class Robot:
                 break  # blocked: the caller reports it
             if before is not None:
                 j = int(np.argmax(np.abs(before)))
-                if abs(before[j]) - abs(e[j]) < 0.2 * abs(before[j]):
+                if pushed and abs(before[j]) - abs(e[j]) < 0.2 * abs(before[j]):
                     misses += 1
                     if misses >= 2:
                         self._trim[:] = accepted
@@ -546,7 +549,12 @@ class Robot:
             if err < self.TRIM_TOLERANCE:
                 break
             before = e
-            self._trim[:5] = np.clip(self._trim[:5] + 0.7 * e, -self.MAX_TRIM, self.MAX_TRIM)
+            j = int(np.argmax(np.abs(e)))
+            old = self._trim[:5].copy()
+            self._trim[:5] = np.clip(old + 0.7 * e, -self.MAX_TRIM, self.MAX_TRIM)
+            # taking a correction back stops at zero; beyond that it is a push and has to prove itself
+            self._trim[:5][old * self._trim[:5] < 0] = 0.0
+            pushed = abs(self._trim[j]) > abs(old[j])
             self._send(goal)
         self.last_trim_error = err
         return err

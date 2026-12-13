@@ -18,6 +18,7 @@ class SaggingArm:
         self.q = np.radians([0.0, -20.0, 40.0, 70.0, 0.0, 0.0])
         self.sag = math.radians(sag_deg)
         self.wall = None if wall_deg is None else math.radians(wall_deg)
+        self.sticky = 0  # ignore this many commands before following again (a joint that gives way slowly)
         self.commands: list[np.ndarray] = []
 
     def read_joints(self) -> np.ndarray:
@@ -25,6 +26,9 @@ class SaggingArm:
 
     def write_joints(self, q: np.ndarray) -> None:
         self.commands.append(np.array(q, dtype=float))
+        if self.sticky > 0:
+            self.sticky -= 1
+            return
         self.q = np.array(q, dtype=float)
         self.q[1] -= self.sag
         if self.wall is not None:
@@ -56,3 +60,23 @@ def test_the_correction_does_not_push_against_an_obstacle():
     pushed = max(-20.0 - math.degrees(c[1]) for c in arm.commands)
     assert 0.0 < pushed < 1.0  # two small nudges at most ...
     assert abs(math.degrees(robot._trim[1])) < 0.05  # ... and they are taken back
+
+
+def test_a_correction_that_is_no_longer_needed_is_taken_back_even_if_the_joint_is_slow():
+    arm = SaggingArm(sag_deg=3.0)
+    robot = Robot(arm)
+    robot.motors_on()
+    robot.move_joints(shoulder_lift=-10.0)
+    assert abs(math.degrees(robot._trim[1]) - 3.0) < 0.3
+    arm.sag = math.radians(0.5)  # the next target loads the joint much less
+
+    original = robot._trim_to
+
+    def slow_joint(goal):
+        arm.sticky = 2  # the joint does not follow the first nudges
+        return original(goal)
+
+    robot._trim_to = slow_joint
+    robot.move_joints(shoulder_lift=-12.0)
+    assert abs(math.degrees(arm.q[1]) - (-12.0)) < 0.25
+    assert abs(math.degrees(robot._trim[1]) - 0.5) < 0.3
