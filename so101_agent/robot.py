@@ -64,6 +64,11 @@ POSES_DEG = {
 
 class Robot:
     DT = 0.02  # s, command period
+    # The servos are plain P controllers: under gravity they stop short of the commanded angle, up to
+    # 3 deg, which is more than 1 cm at the gripper when the arm reaches out. After a motion the command
+    # is therefore nudged until the measured angles match the target (`_trim`, kept for the next motion).
+    MAX_TRIM = math.radians(4.0)
+    TRIM_TOLERANCE = math.radians(0.2)
 
     def __init__(self, backend: Backend, limits: Limits | None = None):
         self.backend = backend
@@ -72,6 +77,8 @@ class Robot:
         self.stop_event = threading.Event()
         self._motion = threading.Lock()
         self._target: np.ndarray | None = None
+        self._trim = np.zeros(6)  # command = target + trim
+        self.last_trim_error = 0.0  # rad, largest joint error left after the last motion
         self._grip_force = self.limits.default_grip_force
         self.holding = False
         self._held_offset: float | None = None  # how far the centre of the held object is from the TCP, towards the fixed jaw
@@ -153,6 +160,7 @@ class Robot:
         self.stop_event.clear()
         q = self.joints()
         self._target = q.copy()
+        self._trim[:] = 0.0
         self.backend.set_gripper_force(self._grip_force)
         self.backend.write_joints(q)
         self.backend.set_torque(True)
@@ -199,6 +207,7 @@ class Robot:
         if self._target is not None:
             q[5] = self._target[5]  # keep squeezing a held object
         self._target = q
+        self._trim[:] = 0.0
         self.backend.write_joints(q)
 
     # ------------------------------------------------------------------ motions
@@ -500,12 +509,47 @@ class Robot:
         self._require_ready()
         if self._target is None:
             self._target = self.joints()
+            self._trim[:] = 0.0
         return self._target.copy()
 
     def _send(self, q: np.ndarray) -> None:
         self._check_stop()
         self._target = q.copy()
-        self.backend.write_joints(q)
+        self.backend.write_joints(q + self._trim)
+
+    def _trim_to(self, goal: np.ndarray) -> float:
+        """Nudge the command until the arm really is at `goal`; returns the largest joint error left (rad).
+
+        Only an error that gives way is corrected. If the arm does not follow two nudges in a row it is
+        resting against something (the table, an object): the nudges are taken back, never piled up.
+        """
+        stall = math.radians(self.limits.stall_deg)
+        accepted = self._trim.copy()  # the last trim the arm responded to
+        before: np.ndarray | None = None
+        misses, err = 0, math.inf
+        for _ in range(14):
+            time.sleep(0.12)
+            e = goal[:5] - self.joints()[:5]
+            err = float(np.max(np.abs(e)))
+            if err > stall:
+                break  # blocked: the caller reports it
+            if before is not None:
+                j = int(np.argmax(np.abs(before)))
+                if abs(before[j]) - abs(e[j]) < 0.2 * abs(before[j]):
+                    misses += 1
+                    if misses >= 2:
+                        self._trim[:] = accepted
+                        self._send(goal)
+                        break
+                else:
+                    misses, accepted = 0, self._trim.copy()
+            if err < self.TRIM_TOLERANCE:
+                break
+            before = e
+            self._trim[:5] = np.clip(self._trim[:5] + 0.7 * e, -self.MAX_TRIM, self.MAX_TRIM)
+            self._send(goal)
+        self.last_trim_error = err
+        return err
 
     def _check_target(self, x: float, y: float, z: float) -> None:
         lim = self.limits
@@ -606,7 +650,7 @@ class Robot:
                     if t >= total:
                         break
                     time.sleep(self.DT)
-                # let the arm settle
+                # let the arm settle, then correct what the servos left undone
                 goal = knots[-1]
                 t1 = time.monotonic()
                 while time.monotonic() - t1 < 1.2:
@@ -615,16 +659,16 @@ class Robot:
                         break
                     self._check_stop()
                     time.sleep(self.DT)
-                else:
-                    if err > math.radians(self.limits.stall_deg):
-                        # something is in the way: stop pushing against it
-                        self._hold()
-                        got, want = self.kin.fk(self.joints()), self.kin.fk(goal)
-                        raise RobotError(
-                            f"The arm was blocked before reaching the target (a joint is {math.degrees(err):.0f} deg off). "
-                            f"TCP is at x={got.x:.3f} y={got.y:.3f} z={got.z:.3f} instead of x={want.x:.3f} y={want.y:.3f} z={want.z:.3f}. "
-                            "It probably touched an object or the table. The arm holds its current position; look at the cameras before continuing."
-                        )
+                err = self._trim_to(goal)
+                if err > math.radians(self.limits.stall_deg):
+                    # something is in the way: stop pushing against it
+                    self._hold()
+                    got, want = self.kin.fk(self.joints()), self.kin.fk(goal)
+                    raise RobotError(
+                        f"The arm was blocked before reaching the target (a joint is {math.degrees(err):.0f} deg off). "
+                        f"TCP is at x={got.x:.3f} y={got.y:.3f} z={got.z:.3f} instead of x={want.x:.3f} y={want.y:.3f} z={want.z:.3f}. "
+                        "It probably touched an object or the table. The arm holds its current position; look at the cameras before continuing."
+                    )
             finally:
                 self.busy = False
                 self.moving_time += time.monotonic() - t_start
