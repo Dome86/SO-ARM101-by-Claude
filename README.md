@@ -199,6 +199,7 @@ on the gripper. Figures are from single runs.
 | Positioning | Eight points 4 cm above the table: commanded and measured position (from the encoders) agree within **about 1 mm** with the sag correction, up to 14 mm without. A ruler check of one pose agreed within about 5 mm. |
 | Camera calibration | From 19 gripper-tip positions at three heights: each point predicted from the others is off by **2.0 mm on average, 5.7 mm at worst**. |
 | Pick and place by Claude | A 3.5 cm plastic strawberry, found in the fixed camera, picked up, lifted 6 cm and put down **within 1 cm** of the target. It took two grasp attempts, 143 s and $0.32 (Opus 5.5, medium effort). |
+| The same with `approach`/`grasp` | Same strawberry, after the changes described below: grasped at the **first attempt**, put down **within 5 mm** of the target, 82 s and $0.18, 7 tool calls. One run. |
 
 What went wrong on the way, and what it taught:
 
@@ -220,8 +221,9 @@ What went wrong on the way, and what it taught:
 Not tried or known to be weak on the real arm:
 
 - Chess, objects other than the one above, and anything like a series of runs.
-- `approach`/`grasp`, the grip that follows a yielding object, and `speed` on `pick`, `place` and `go_pose` came out of
-  that run and have so far only been tested in the simulation and on a simulated gripper.
+- `approach`/`grasp` and `speed` on `pick`, `place` and `go_pose` came out of the first runs and have been used on the
+  real arm in exactly one run. The grip that follows a yielding object has only been tested on a simulated gripper: in
+  that run the strawberry was held firmly from the start.
 - `holding_object` knows that the jaws were stopped, not by what: with the strawberry caught beside a jaw it said
   "holding". Confirm a grasp with a camera.
 - The gripper camera is not calibrated; Claude uses its picture by eye.
