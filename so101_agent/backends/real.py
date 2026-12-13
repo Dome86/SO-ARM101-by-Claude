@@ -85,9 +85,16 @@ class Camera:
 class RealBackend(Backend):
     name = "real"
 
-    def __init__(self, port: str, robot_id: str = "follower", cameras: dict | None = None, offsets_deg: dict | None = None, limit_margin_deg: float = 2.0):
+    def __init__(self, port: str, robot_id: str = "follower", cameras: dict | None = None, offsets_deg: dict | None = None, limit_margin_deg: float = 2.0, limits_deg: dict | None = None):
         self.port, self.robot_id = port, robot_id
         self._offsets = np.array([math.radians((offsets_deg or {}).get(j, 0.0)) for j in JOINTS])
+        unknown = set(limits_deg or {}) - set(JOINTS[:5])
+        if unknown:
+            raise ValueError(f"limits_deg: unknown joint(s) {sorted(unknown)}; allowed are {list(JOINTS[:5])}")
+        self._limits_deg = {j: (float(lo), float(hi)) for j, (lo, hi) in (limits_deg or {}).items()}
+        for j, (lo, hi) in self._limits_deg.items():
+            if not lo < hi:
+                raise ValueError(f"limits_deg: {j} = [{lo}, {hi}] must be [min, max] with min < max")
         self._margin = math.radians(limit_margin_deg)
         self._cameras = {name: Camera(name, **cfg) for name, cfg in (cameras or {}).items()}
         self._io = threading.RLock()
@@ -149,6 +156,12 @@ class RealBackend(Backend):
         lo = self._to_rad(self._raw_min) + self._margin
         hi = self._to_rad(self._raw_max) - self._margin
         lo[5], hi[5] = GRIPPER_CLOSED, min(GRIPPER_OPEN, hi[5] + self._margin)
+        # limits found on this arm (a cable, an attachment): they can only narrow the calibrated range
+        for j, (a, b) in self._limits_deg.items():
+            i = JOINTS.index(j)
+            lo[i], hi[i] = max(lo[i], math.radians(a)), min(hi[i], math.radians(b))
+            if not lo[i] < hi[i]:
+                raise ValueError(f"limits_deg: {j} = [{a}, {b}] lies outside the range the calibration allows")
         self.joint_limits = np.column_stack([lo, hi])
 
     def _to_rad(self, raw: np.ndarray) -> np.ndarray:

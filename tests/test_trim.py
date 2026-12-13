@@ -101,3 +101,18 @@ def test_an_arm_set_down_for_switching_off_counts_as_folded():
     robot.last_motion_end -= 3600.0
     arm.commands.clear()
     assert robot.auto_park(120.0) is False and not arm.commands
+
+
+def test_the_wrist_roll_for_a_grasp_direction_respects_a_narrowed_roll_range():
+    arm = SaggingArm()
+    # the real test arm: the encoder jumps at +90 deg, so the app keeps the roll below 80
+    arm.joint_limits = np.radians([[-113.0, 121.0], [-104.9, 102.4], [-100.8, 89.8], [-101.7, 98.8], [-155.0, 80.0], [-10.0, 100.0]])
+    robot = Robot(arm)
+    folded = 0
+    for yaw in range(0, 180, 5):
+        roll = robot.roll_for_yaw(0.22, 0.03, 0.02, float(yaw))
+        assert -155.0 <= roll <= 80.0
+        folded += roll < -90.0
+        got = robot.kin.jaw_yaw(robot.kin.ik(0.22, 0.03, 0.02, 90.0, roll))
+        assert abs((got - yaw + 90.0) % 180.0 - 90.0) < 2.0  # the jaws close along the direction asked for
+    assert folded >= 1  # some directions needed the other half turn

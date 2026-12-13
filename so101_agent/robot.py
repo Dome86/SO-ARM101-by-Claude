@@ -389,7 +389,8 @@ class Robot:
         """Wrist roll (deg) at which the jaws close along the table direction `yaw` (deg) for a grasp at (x, y, z).
 
         yaw is measured in the table plane from the x axis towards the y axis. The jaws are symmetric,
-        so yaw and yaw + 180 are the same grasp; the smaller wrist rotation is returned.
+        so yaw and yaw + 180 are the same grasp; the smaller wrist rotation is returned, or the other
+        one if the wrist cannot turn that far on this arm.
         """
         try:
             q0, pitch = self.kin.ik_auto(x, y, z, 0.0, prefer=pitch)
@@ -397,7 +398,13 @@ class Robot:
             sign = 1.0 if ((self.kin.jaw_yaw(self.kin.ik(x, y, z, pitch, 10.0, q0)) - base + 180.0) % 360.0 - 180.0) > 0 else -1.0
         except KinematicsError as e:
             raise RobotError(str(e)) from None
-        return sign * ((yaw - base + 90.0) % 180.0 - 90.0)
+        roll = sign * ((yaw - base + 90.0) % 180.0 - 90.0)
+        lo, hi = (math.degrees(v) for v in self.kin.limits[4])
+        if roll > hi and roll - 180.0 >= lo:
+            roll -= 180.0
+        elif roll < lo and roll + 180.0 <= hi:
+            roll += 180.0
+        return roll
 
     def pick(self, x: float, y: float, z: float = 0.016, width: float = 0.03, roll: float = 0.0, force: float | None = None, lift: float = 0.05, yaw: float | None = None, clearance: float | None = None, pitch: float = 90.0, jaw_offset: float | None = None) -> dict:
         """Top-down grasp of an object whose centre is at (x, y) and that is `width` wide between the jaws.

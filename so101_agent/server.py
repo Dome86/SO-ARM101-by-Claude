@@ -39,7 +39,7 @@ def make_backend(cfg: Config) -> Backend:
 
     if not cfg.serial_port:
         raise SystemExit("The serial port of the real arm is missing: set port = \"/dev/tty...\" under [real] in config.toml or pass --port.")
-    return RealBackend(cfg.serial_port, cfg.robot_id, cfg.cameras, cfg.offsets_deg)
+    return RealBackend(cfg.serial_port, cfg.robot_id, cfg.cameras, cfg.offsets_deg, limits_deg=cfg.limits_deg)
 
 
 class App:

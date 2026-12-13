@@ -208,8 +208,10 @@ What went wrong on the way, and what it taught:
 - **Look before closing.** The grasp that worked was the one where Claude stopped a few centimetres above the object and
   checked through the gripper camera that it sat between the jaws. Finding a dark red object by colour in a dim picture
   was 1–2 cm off.
-- **A blocked wrist.** Turning the wrist far in one direction was stopped by something, probably the gripper camera's
-  cable. The app noticed and stopped the arm, but it does not know that limit in advance.
+- **A blocked wrist.** Turning the wrist far in one direction was stopped: by its own end stop, as turning it by hand
+  later showed (free from −167° to +168°). LeRobot's calibration treats the wrist roll as a full turn, so the app did not
+  know. The servo's encoder also jumps at one angle, and a wrist that overshot it would be driven the long way round into
+  the stop. Limits found like this go under `[real.limits_deg]` in `config.toml`.
 
 Not tried or known to be weak on the real arm:
 

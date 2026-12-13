@@ -37,6 +37,13 @@ auto_park_s = 45                 # fold the idle, extended arm back after this m
 # elbow_flex = 0.0
 # wrist_roll = -90.0
 
+# Joint limits found on your arm, in degrees as the app shows them (after the offsets above). They can only
+# narrow the range from LeRobot's calibration. Useful for the wrist roll, which LeRobot treats as a full turn
+# although the gripper camera's cable stops it earlier: turn the wrist by hand with the motors off and read
+# the angles in the app.
+# [real.limits_deg]
+# wrist_roll = [-150.0, 85.0]
+
 # Chess on the real arm (in the simulation simply load the scene "Chess board").
 # The board lies square in front of the robot, the robot's own pieces nearest to the base.
 # [chess]

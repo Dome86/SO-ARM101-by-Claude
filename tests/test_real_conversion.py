@@ -43,3 +43,22 @@ def test_limits_fit_the_kinematic_model(backend):
     # the home and rest poses must be usable with this arm's limits
     q = np.r_[kin.ik(0.22, 0.05, 0.03, 90), 0.0]
     assert kin.check(q) is None
+
+
+def test_limits_found_on_the_arm_narrow_the_calibrated_range():
+    cal = {j: SimpleNamespace(range_min=lo, range_max=hi) for j, (lo, hi) in RANGES.items()}
+    b = RealBackend("/dev/null", offsets_deg={"wrist_roll": -90.0}, limits_deg={"wrist_roll": [-150.0, 60.0], "shoulder_pan": [-400.0, 30.0]})
+    b._setup_conversion(cal)
+    roll, pan = np.degrees(b.joint_limits[4]), np.degrees(b.joint_limits[0])
+    assert roll == pytest.approx([-150.0, 60.0])
+    assert pan[1] == pytest.approx(30.0) and pan[0] > -120.0  # a wider value does not extend the calibrated range
+    kin = Kinematics(b.joint_limits)
+    assert math.degrees(kin.limits[4, 1]) == pytest.approx(60.0)
+
+    with pytest.raises(ValueError, match="unknown joint"):
+        RealBackend("/dev/null", limits_deg={"wrist": [-10, 10]})
+    with pytest.raises(ValueError, match="min < max"):
+        RealBackend("/dev/null", limits_deg={"wrist_roll": [10, -10]})
+    outside = RealBackend("/dev/null", limits_deg={"elbow_flex": [120.0, 130.0]})
+    with pytest.raises(ValueError, match="outside the range"):
+        outside._setup_conversion(cal)

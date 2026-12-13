@@ -30,6 +30,7 @@ class Config:
     robot_id: str = "follower"
     cameras: dict = field(default_factory=dict)  # name -> {index, width, height, rotate}
     offsets_deg: dict = field(default_factory=dict)  # joint -> trim in degrees
+    limits_deg: dict = field(default_factory=dict)  # joint -> [min, max] in degrees, narrows the calibrated range
     auto_park_s: float = 45.0  # fold the idle arm back after this many seconds (0 = never)
     limits: Limits = field(default_factory=Limits)
     chess: dict = field(default_factory=dict)  # [chess] section: enabled, square, x0, y0, surface_z, piece_diameter, heights, bin, camera
@@ -55,6 +56,7 @@ def load_config(path: Path | None = None, **overrides) -> Config:
     cfg.robot_id = real.get("robot_id", cfg.robot_id)
     cfg.cameras = real.get("cameras", {})
     cfg.offsets_deg = real.get("offsets_deg", {})
+    cfg.limits_deg = real.get("limits_deg", {})
     cfg.auto_park_s = float(real.get("auto_park_s", cfg.auto_park_s))
     cfg.chess = dict(raw.get("chess", {}))
     known = {f.name for f in fields(Limits)}
