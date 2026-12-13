@@ -16,6 +16,34 @@ import cv2
 import numpy as np
 
 
+def fit_projection(xyz: np.ndarray, uv: np.ndarray) -> np.ndarray:
+    """3x4 projection matrix that maps the points xyz (n, 3) to the pixels uv (n, 2): normalised DLT."""
+
+    def normalise(pts: np.ndarray) -> np.ndarray:
+        centre = pts.mean(0)
+        scale = np.sqrt(pts.shape[1]) / np.linalg.norm(pts - centre, axis=1).mean()
+        t = np.eye(pts.shape[1] + 1)
+        t[:-1, :-1] *= scale
+        t[:-1, -1] = -scale * centre
+        return t
+
+    tx, tu = normalise(xyz), normalise(uv)
+    xh = (tx @ np.c_[xyz, np.ones(len(xyz))].T).T
+    uh = (tu @ np.c_[uv, np.ones(len(uv))].T).T
+    rows = []
+    for (x, y, z, w), (u, v, _) in zip(xh, uh):
+        rows.append([x, y, z, w, 0, 0, 0, 0, -u * x, -u * y, -u * z, -u * w])
+        rows.append([0, 0, 0, 0, x, y, z, w, -v * x, -v * y, -v * z, -v * w])
+    p = np.linalg.svd(np.array(rows))[2][-1].reshape(3, 4)
+    p = np.linalg.inv(tu) @ p @ tx
+    return p / np.linalg.norm(p[2, :3])
+
+
+def project_points(p: np.ndarray, xyz: np.ndarray) -> np.ndarray:
+    h = (p @ np.c_[xyz, np.ones(len(xyz))].T).T
+    return h[:, :2] / h[:, 2:3]
+
+
 class CameraCalibration:
     def __init__(self, path: Path | None = None):
         self.path = path
@@ -63,6 +91,42 @@ class CameraCalibration:
         back = np.array([self.pixel_to_table(camera, u, v) for u, v in pts[:, :2]])
         err = np.linalg.norm(back - pts[:, 2:4], axis=1)
         return {"points": len(pts), "mean_error_mm": round(float(err.mean()) * 1000, 1), "max_error_mm": round(float(err.max()) * 1000, 1)}
+
+    def solve_projection(self, camera: str, points: list, table_z: float = 0.0) -> dict:
+        """Calibrate from points in space: each entry is [u, v, x, y, z] (pixel and robot coordinates in metres).
+
+        Unlike the homography of `solve`, this also works for a camera that looks at the table at an
+        angle and for points above the table, and it yields the position of the camera, which the
+        parallax correction needs. At least 8 points that do not all lie in one plane.
+        """
+        pts = np.array(points, dtype=float)
+        if pts.ndim != 2 or pts.shape[1] != 5 or len(pts) < 8:
+            raise ValueError("need at least 8 points [u, v, x, y, z]")
+        if np.linalg.matrix_rank(np.c_[pts[:, 2:5] - pts[:, 2:5].mean(0)], tol=0.01) < 3:
+            raise ValueError("the points all lie in one plane (within 1 cm); add points at other heights")
+        p = fit_projection(pts[:, 2:5], pts[:, 0:2])
+        err_px = np.linalg.norm(project_points(p, pts[:, 2:5]) - pts[:, 0:2], axis=1)
+        loo = []
+        for i in range(len(pts)):  # each point predicted from a fit without it, as a distance at the point's height
+            rest = np.delete(pts, i, axis=0)
+            pi = fit_projection(rest[:, 2:5], rest[:, 0:2])
+            a = np.c_[pi[:, 0], pi[:, 1], -np.r_[pts[i, 0:2], 1.0]]
+            xy = np.linalg.solve(a, -(pi[:, 2] * pts[i, 4] + pi[:, 3]))[:2]
+            loo.append(float(np.linalg.norm(xy - pts[i, 2:4])))
+        self.set_projection(camera, p, table_z)
+        with self._lock:
+            self.data[camera]["P"] = p.tolist()
+            self.data[camera]["points3d"] = pts.tolist()
+            self._save()
+            centre = self.data[camera]["camera_position"]
+        return {
+            "points": len(pts),
+            "mean_error_px": round(float(err_px.mean()), 1),
+            "max_error_px": round(float(err_px.max()), 1),
+            "mean_error_mm": round(float(np.mean(loo)) * 1000, 1),  # leave-one-out
+            "max_error_mm": round(float(np.max(loo)) * 1000, 1),
+            "camera_position": [round(float(v), 3) for v in centre],
+        }
 
     # ------------------------------------------------------------ queries
     def has(self, camera: str) -> bool:

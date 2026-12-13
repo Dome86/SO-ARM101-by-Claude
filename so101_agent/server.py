@@ -9,6 +9,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
+import numpy as np
+
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -399,6 +401,16 @@ def create_app(cfg: Config) -> FastAPI:
         tip = await asyncio.to_thread(lambda: ctx.robot.kin.tip(ctx.robot.joints()))
         n = ctx.calibration.add_point(cam, float(body["u"]), float(body["v"]), float(tip[0]), float(tip[1]))
         return {"points": n, "tip": [round(float(v), 4) for v in tip]}
+
+    @app.post("/api/calibration/{cam}/projection")
+    async def calibration_projection(cam: str, body: dict):
+        """Calibrate from points in space [u, v, x, y, z] (e.g. gripper-tip positions at several heights)."""
+        if cam not in ctx.backend.camera_names:
+            raise HTTPException(404, f"unknown camera {cam}")
+        try:
+            return ctx.calibration.solve_projection(cam, body.get("points", []), cfg.limits.table_z)
+        except (ValueError, np.linalg.LinAlgError) as e:
+            raise HTTPException(400, str(e)) from None
 
     @app.post("/api/calibration/{cam}/solve")
     async def calibration_solve(cam: str):
