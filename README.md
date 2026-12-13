@@ -13,8 +13,11 @@ The app runs in two modes with an **identical interface**:
 
 It is modelled on the video [“Can Agent Control a Real Robot Arm?”](https://www.youtube.com/watch?v=qL5PtLVhsEk) by Nikodem Bartnik.
 
-> **Status:** The simulation is fully tested (including real Claude runs and chess games). The driver for the real arm is
-> written but **not yet tried on hardware**. Please follow the [checklist for the first start](#first-start-on-the-real-arm).
+> **Status (December 2026):** The simulation is fully tested, including real Claude runs and chess games. On a **real
+> SO-101** the app has moved the arm, calibrated a camera and had Claude pick up a small object and put it down
+> elsewhere. That is one arm and a handful of runs, not a reliability test, and **chess on the real arm is still
+> untried**. See [What has been tried on the real arm](#what-has-been-tried-on-the-real-arm) and follow the
+> [checklist for the first start](#first-start-on-the-real-arm).
 
 ## Quick start (simulation)
 
@@ -120,6 +123,9 @@ The cost shown is the API equivalent of the tokens used. With a subscription it 
    `data/camera_test/`) and enter them in `config.toml`. A good setup is
    - a **fixed camera** looking at the table from above or at an angle (e.g. `top`) and
    - optionally a camera on the gripper, which must be named `wrist`.
+
+   On macOS the program that starts the app needs the camera permission. Start the app from a terminal that has it
+   (the first `cameras` run asks for it); without it the cameras open but deliver no pictures.
 4. The arm must stand so that the underside of the base is level with the table surface (otherwise adjust `table_z`).
 
 ### First start on the real arm
@@ -135,19 +141,29 @@ The first time, go through these steps in order and keep a hand on the power sup
    the gripper camera and the moving jaw point in the twin and on the arm. If they differ by a quarter turn, set
    `wrist_roll = -90` (or `90`) under `[real.offsets_deg]`; otherwise the jaws close across the direction the app
    reports and grasps miss.
-3. Put the arm back in the rest position and press **Motors on**. The arm must stay still.
+3. Put the arm back in the rest position and press **Motors on**. The arm must stay still. (Connecting never
+   switches the motors on by itself, and the arm may lie a little beyond the model's joint limits in the rest position.)
 4. Press **Home** and watch. A low speed in `config.toml` is sensible to begin with
    (`[limits] max_speed_deg_s = 40`).
 5. **Calibrate the camera** (below), then give a first simple task, e.g. “Move 10 cm above the centre of the table and back again”.
 
 ### Calibrating a camera
 
-For Claude to convert pixels into table coordinates, every fixed camera needs a calibration. There are two ways:
+For Claude to convert pixels into table coordinates, every fixed camera needs a calibration. There are three ways:
 
 - **By clicking** (reliable, 2 minutes): in the “Camera calibration” section press “Calibrate …”. The arm moves to a series of
   points just above the table, and each time you click on the gripper tip in the image. After 6–8 points press “Compute and save”.
 - **By Claude** (as in the video): give the task “Calibrate the camera top”. Claude moves to points, finds the
   gripper tip in the image by itself and checks the result. This takes longer and costs tokens.
+- **From points in space** (for a camera that looks at the table at an angle): send gripper-tip positions at several
+  heights as `[u, v, x, y, z]` (pixel and robot coordinates in metres) to `POST /api/calibration/<camera>/projection`.
+  The app fits the full camera projection instead of a flat table mapping, which also gives the position of the camera
+  for the parallax correction, and reports the error of each point predicted from the others. There is no button for
+  this yet, and finding the tip in the pictures is up to you; on the test arm a script drove the arm to 32 poses and
+  looked for the lowest dark point that is not in the background.
+
+The first two ways assume the clicked tip lies in the table plane. With a camera straight above the table that is close
+enough; with a camera at an angle the height of the tip above the table shifts it noticeably, and the third way is better.
 
 The calibration is stored in `data/camera_calibration_real.json` and stays valid as long as neither the camera nor the arm is moved.
 
@@ -159,6 +175,11 @@ A language model is controlling real motors. The app therefore limits what can h
 - Every motion is **checked before it starts**: joint limits (the model's and your calibration's), no part of the arm below the
   table surface, target inside the allowed area. Refused motions are returned to Claude with the reason.
 - **Limited speed** and smooth trajectories; motions the arm cannot follow (obstacle, overload) are aborted.
+- **No surprise at switch-on or switch-off:** connecting leaves the motors off, switching on holds the pose the arm is
+  in, and before the motors go off the arm lowers the gripper to just above the table so that it does not drop.
+- **Sag correction:** the servos stop a little short of the commanded angle under load (up to 14 mm at the gripper of
+  the test arm). After each motion the app nudges the command until the measured angles match; it gives up and takes
+  the nudge back when the joint does not respond, so it does not push against an obstacle.
 - **Gentle gripper:** limited grip force, and after closing it does not keep pressing against the object.
 - **Overheating protection:** if the arm stays stretched out for a long time while Claude is thinking, it folds itself back
   automatically (`auto_park_s`); when the motors are too hot, motions are refused.
@@ -167,6 +188,36 @@ A language model is controlling real motors. The app therefore limits what can h
   therefore listens only on `127.0.0.1` and rejects requests from other websites. Do not expose it to the network.
 
 This is no substitute for supervision: stay with the real arm, keep the workspace clear and the power supply within reach.
+
+## What has been tried on the real arm
+
+One SO-101 follower with a fixed webcam about 60 cm away, looking at the table at an angle in dim light, and a camera
+on the gripper. Figures are from single runs.
+
+| | Result |
+|---|---|
+| Positioning | Eight points 4 cm above the table: commanded and measured position (from the encoders) agree within **about 1 mm** with the sag correction, up to 14 mm without. A ruler check of one pose agreed within about 5 mm. |
+| Camera calibration | From 19 gripper-tip positions at three heights: each point predicted from the others is off by **2.0 mm on average, 5.7 mm at worst**. |
+| Pick and place by Claude | A 3.5 cm plastic strawberry, found in the fixed camera, picked up, lifted 6 cm and put down **within 1 cm** of the target. It took two grasp attempts, 143 s and $0.32 (Opus 5.5, medium effort). |
+
+What went wrong on the way, and what it taught:
+
+- **The wrist-roll zero was a quarter turn off.** The first grasp run failed twice because the jaws closed across the
+  direction the app reported. The digital twin showed it, once someone looked: the gripper camera pointed sideways on
+  the arm and up in the twin. Hence the emphasis in the [checklist](#first-start-on-the-real-arm).
+- **Look before closing.** The grasp that worked was the one where Claude stopped a few centimetres above the object and
+  checked through the gripper camera that it sat between the jaws. Finding a dark red object by colour in a dim picture
+  was 1–2 cm off.
+- **A blocked wrist.** Turning the wrist far in one direction was stopped by something, probably the gripper camera's
+  cable. The app noticed and stopped the arm, but it does not know that limit in advance.
+
+Not tried or known to be weak on the real arm:
+
+- Chess, objects other than the one above, and anything like a series of runs.
+- `holding_object` was wrong in both directions on the real gripper; confirm a grasp with a camera.
+- `pick`, `place` and `go_pose` take no speed, so a task that asks for slow motions makes Claude drive every step itself.
+- The gripper camera is not calibrated; Claude uses its picture by eye.
+- Occasionally a camera delivers no pictures after the app starts; starting the app again fixed it.
 
 ## How it works
 
@@ -187,7 +238,8 @@ backends/sim.py   backends/real.py
 - `kinematics.py` converts between joint angles and the grasp position (based on the MuJoCo model of the SO-101) and
   checks for collisions with the table.
 - `robot.py` is the only place that executes motions – the same code for the simulation and the real arm.
-- `vision.py` contains the pixel ↔ table conversion, the coordinate grid and a simple colour detection.
+- `vision.py` contains the pixel ↔ table conversion (flat mapping or full camera projection), the coordinate grid and a
+  simple colour detection.
 - `chess_game.py` holds the chess game: the geometry of the board, how a move becomes grasps, and reading the board from the camera.
 - `prompt.py` describes the arm to Claude: coordinate system, reach, gripper geometry, how to work.
 
@@ -208,8 +260,9 @@ python -m pytest
 ```
 
 The tests run without hardware and without Claude: kinematics, picking and placing in the simulation, STOP, blockage detection,
-camera conversion, the conversion of the real arm's servo values, and chess (moves, captures, castling, recognising the
-human's move with the camera). They take about three minutes.
+camera conversion and calibration, the conversion of the real arm's servo values, the sag correction and the automatic
+parking on a simulated servo, and chess (moves, captures, castling, recognising the human's move with the camera).
+They take about four minutes.
 
 ## Licence of the robot models
 
