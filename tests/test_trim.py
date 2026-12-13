@@ -80,3 +80,24 @@ def test_a_correction_that_is_no_longer_needed_is_taken_back_even_if_the_joint_i
     robot.move_joints(shoulder_lift=-12.0)
     assert abs(math.degrees(arm.q[1]) - (-12.0)) < 0.25
     assert abs(math.degrees(robot._trim[1]) - 0.5) < 0.3
+
+
+def test_switching_on_does_not_trigger_the_automatic_parking():
+    arm = SaggingArm()  # an extended pose, far from 'home' and 'rest'
+    robot = Robot(arm)
+    robot.last_motion_end -= 3600.0  # the app has been running for an hour with the motors off
+    robot.motors_on()
+    arm.commands.clear()
+    assert robot.auto_park(120.0) is False and not arm.commands
+    robot.last_motion_end -= 3600.0  # ... but an extended arm that then idles for long is folded
+    assert robot.auto_park(120.0) is True
+
+
+def test_an_arm_set_down_for_switching_off_counts_as_folded():
+    arm = SaggingArm()
+    arm.q = np.radians([-0.1, -98.3, 91.1, 67.9, -0.2, 0.0])  # the real arm lying on the table, wrist lowered
+    robot = Robot(arm)
+    robot.motors_on()
+    robot.last_motion_end -= 3600.0
+    arm.commands.clear()
+    assert robot.auto_park(120.0) is False and not arm.commands

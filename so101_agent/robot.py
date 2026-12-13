@@ -105,9 +105,7 @@ class Robot:
             return False
         if time.monotonic() - self.last_motion_end < idle_s:
             return False
-        q = self.joints()[:5]
-        folded = any(float(np.max(np.abs(q - self._pose(name)))) < math.radians(12.0) for name in POSES_DEG)
-        if folded:
+        if self._folded(self.joints()):
             return False
         try:
             self.home(speed=0.6)
@@ -156,8 +154,17 @@ class Robot:
         return self.holding
 
     # ------------------------------------------------------------------ power / stop
+    def _folded(self, q: np.ndarray) -> bool:
+        """Whether the arm is folded close to the base, where holding it costs the motors little.
+
+        Only the two joints that carry the arm count. The wrist does not: the arm that was set down
+        for switching off has its wrist lowered onto the table, well away from the 'rest' pose.
+        """
+        return any(float(np.max(np.abs(q[1:3] - self._pose(name)[1:3]))) < math.radians(12.0) for name in POSES_DEG)
+
     def motors_on(self) -> dict:
         self.stop_event.clear()
+        self.last_motion_end = time.monotonic()  # the idle time counts from switching on, not from the last motion before
         q = self.joints()
         self._target = q.copy()
         self._trim[:] = 0.0

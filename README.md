@@ -124,12 +124,17 @@ The cost shown is the API equivalent of the tokens used. With a subscription it 
 
 ### First start on the real arm
 
-The hardware part is still untried. The first time, go through these steps in order and keep a hand on the power supply:
+The first time, go through these steps in order and keep a hand on the power supply:
 
 1. Put the arm in the rest position, plug it in and start `python -m so101_agent --real`. The motors stay **off** at first.
 2. **Check the digital twin:** move the arm by hand and compare it with the “Digital twin” image. Every joint
    must move in the same direction and about the same distance. Small deviations can be corrected with `[real.offsets_deg]`.
    If a joint turns the wrong way round, **do not continue** – the calibration then does not match the model.
+   **Look at the wrist roll in particular:** LeRobot's calibration takes whatever angle the wrist had as zero, and
+   a wrong zero changes neither the position of the gripper nor anything else that is easy to see. Compare which way
+   the gripper camera and the moving jaw point in the twin and on the arm. If they differ by a quarter turn, set
+   `wrist_roll = -90` (or `90`) under `[real.offsets_deg]`; otherwise the jaws close across the direction the app
+   reports and grasps miss.
 3. Put the arm back in the rest position and press **Motors on**. The arm must stay still.
 4. Press **Home** and watch. A low speed in `config.toml` is sensible to begin with
    (`[limits] max_speed_deg_s = 40`).

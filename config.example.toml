@@ -29,9 +29,13 @@ auto_park_s = 45                 # fold the idle, extended arm back after this m
 # [real.cameras.wrist]
 # index = 1
 
-# Fine trim of the joint angles in degrees, in case the digital twin deviates from the real arm.
+# Correction of the joint angles in degrees, in case the digital twin deviates from the real arm.
+# The wrist roll deserves a look: LeRobot's calibration takes whatever angle the wrist had as its
+# zero. If the twin shows the gripper camera on top while the real one points sideways, enter the
+# difference here (e.g. -90).
 # [real.offsets_deg]
 # elbow_flex = 0.0
+# wrist_roll = -90.0
 
 # Chess on the real arm (in the simulation simply load the scene "Chess board").
 # The board lies square in front of the robot, the robot's own pieces nearest to the base.
