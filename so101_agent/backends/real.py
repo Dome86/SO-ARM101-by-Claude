@@ -111,9 +111,16 @@ class RealBackend(Backend):
             )
         self._setup_conversion(cal)
 
-        # connect() configures the servos and leaves the torque ON; start with the motors off instead.
-        self.robot.connect(calibrate=False)
-        self.bus = self.robot.bus
+        # LeRobot's connect() configures the servos and switches the torque ON when it is done.
+        # The motors must stay off until the operator switches them on, so the "on" is suppressed
+        # for the duration of connect(): the arm is never energised at start, not even briefly.
+        bus = self.robot.bus
+        bus.enable_torque = lambda *args, **kwargs: None
+        try:
+            self.robot.connect(calibrate=False)
+        finally:
+            del bus.enable_torque  # back to the method of the class
+        self.bus = bus
         with self._io:
             self.bus.disable_torque()
         self._torque = False

@@ -32,7 +32,20 @@ def main() -> None:
         args.out.mkdir(parents=True, exist_ok=True)
         found = list_cameras()
         if not found:
-            print("No camera found (check the camera permission for the terminal in the macOS System Settings).")
+            # The first time, macOS asks whether this program may use the camera, and the attempt that
+            # triggered the question fails. Keep trying while the question is on the screen.
+            import time
+
+            print("No camera can be opened yet. If macOS is asking for camera access, please allow it - waiting up to 60 s ...", flush=True)
+            deadline = time.monotonic() + 60
+            while not found and time.monotonic() < deadline:
+                time.sleep(3)
+                found = list_cameras()
+        if not found:
+            print(
+                "No camera found. Check the camera permission of the program this was started from "
+                "(macOS System Settings > Privacy & Security > Camera)."
+            )
         for cam in found:
             path = args.out / f"camera_{cam['index']}.jpg"
             cv2.imwrite(str(path), cam["frame"])

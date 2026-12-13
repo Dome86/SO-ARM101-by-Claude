@@ -60,3 +60,32 @@ def test_table_height_is_respected_when_the_base_stands_higher():
     assert Kinematics().check(np.r_[q, 0.0]) is not None  # the same pose is inside a table at z = 0
     low = raised.ik(0.24, 0.0, -0.095, 90.0, 0.0)  # the jaw tips reach about 1 cm below the grasp point
     assert "table" in (raised.check(np.r_[low, 0.0]) or "")
+
+
+def test_leaving_the_real_rest_pose_never_presses_the_gripper_down():
+    """The real arm rests a few degrees beyond the model's joint limits, gripper just above the table.
+
+    Unfolding from there must lift the gripper from the first step on - and a path that would
+    push it into the table has to be refused although the start pose itself is "not allowed".
+    """
+    import pytest
+
+    from so101_agent.robot import POSES_DEG, Robot, RobotError
+
+    class Arm:  # joint limits as derived from a real calibration file
+        joint_limits = np.radians([[-113, 121], [-104.9, 102.4], [-100.8, 89.8], [-101.7, 98.8], [-178, 178], [-10, 100]])
+
+    robot = Robot(Arm())
+    rest = np.radians([0.5, -106.7, 90.6, 76.4, -3.0, 0.0])
+    assert robot.kin.check(rest) is not None  # outside the model's limits
+    start_height = robot.kin.lowest_point(rest)
+    for pose in ("home", "side"):
+        goal = np.r_[np.radians(POSES_DEG[pose]), rest[5]]
+        path = [*robot._leave_low_pose(rest, goal), goal]
+        assert robot._lowest_on_path([rest, *path]) >= start_height - 0.001
+        robot._validate(rest, path)
+
+    down = rest.copy()
+    down[1] = math.radians(-98.0)  # leaning the folded arm forward pushes the gripper into the table
+    with pytest.raises(RobotError, match="press the gripper"):
+        robot._validate(rest, [down, np.r_[np.radians(POSES_DEG["home"]), rest[5]]])

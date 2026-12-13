@@ -240,7 +240,8 @@ def create_app(cfg: Config) -> FastAPI:
     @app.post("/api/pose")
     async def pose(body: dict):
         require_idle()
-        return await robot_call(ctx.robot.go_pose, str(body.get("name")), 0.8)
+        speed = min(1.0, max(0.05, float(body.get("speed", 0.8))))
+        return await robot_call(ctx.robot.go_pose, str(body.get("name")), speed)
 
     @app.post("/api/sim/reset")
     async def sim_reset(body: dict):

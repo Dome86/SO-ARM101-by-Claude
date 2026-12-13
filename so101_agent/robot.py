@@ -244,16 +244,44 @@ class Robot:
         goal = np.r_[self._pose(name), cur[5]]
         lo, hi = self.kin.limits[:5, 0] + 0.03, self.kin.limits[:5, 1] - 0.03
         goal[:5] = np.clip(goal[:5], lo, hi)
-        path = [goal]
-        # from a low position first lift the forearm, so the gripper does not sweep over the table
-        if self.kin.fk(cur).z < 0.10:
-            mid = cur.copy()
-            mid[1] = min(cur[1], math.radians(-20.0))
-            mid[1] = float(np.clip(mid[1], lo[1], hi[1]))
-            if self.kin.check(mid, self.limits.floor_margin) is None:
-                path.insert(0, mid)
+        path = [*self._leave_low_pose(cur, goal), goal]
         self._run_path(path, speed)
         return self.state()
+
+    def _leave_low_pose(self, cur: np.ndarray, goal: np.ndarray) -> list[np.ndarray]:
+        """Waypoints to insert before `goal` when the gripper is close to the table.
+
+        Going straight to a folded pose can sweep the gripper over the table or press it down.
+        Several ways of lifting it first are tried; the first one on which the gripper never
+        comes closer to the table than it is now (or than 2 cm) is used.
+        """
+        if self.kin.fk(cur).z >= 0.10:
+            return []
+        lo, hi = self.kin.limits[:5, 0] + 0.03, self.kin.limits[:5, 1] - 0.03
+        candidates: list[list[np.ndarray]] = []
+        if cur[1] > math.radians(-20.0):  # reaching forward: pull the shoulder back first
+            mid = cur.copy()
+            mid[1] = float(np.clip(math.radians(-20.0), lo[1], hi[1]))
+            candidates.append([mid])
+        mid = cur.copy()  # folded (e.g. the rest pose): open the elbow first, that lifts the gripper
+        mid[2] = goal[2]
+        mid[:5] = np.clip(mid[:5], lo, hi)  # a waypoint has to lie inside the joint limits
+        candidates += [[mid], []]
+        floor = min(self.kin.lowest_point(cur), 0.02) - 0.001
+        for mids in candidates:
+            if any(self.kin.check(m, self.limits.floor_margin) for m in mids):
+                continue
+            if self._lowest_on_path([cur, *mids, goal]) >= floor:
+                return mids
+        return []  # nothing better: _validate decides whether the direct way is allowed
+
+    def _lowest_on_path(self, knots: list[np.ndarray]) -> float:
+        lowest = math.inf
+        for a, b in zip(knots[:-1], knots[1:]):
+            steps = max(1, int(np.max(np.abs(b[:5] - a[:5])) / math.radians(2.0)))
+            for i in range(1, steps + 1):
+                lowest = min(lowest, self.kin.lowest_point(a + (b - a) * (i / steps)))
+        return lowest
 
     def home(self, speed: float = 1.0) -> dict:
         """Fold the arm back so the cameras see the whole table."""
@@ -496,12 +524,21 @@ class Robot:
     def _validate(self, start: np.ndarray, path: list[np.ndarray]) -> None:
         margin = self.limits.floor_margin
         start_ok = self.kin.check(start, margin) is None
+        # A start pose that the model does not allow is tolerated (the real rest pose lies a little
+        # beyond the model's joint limits), but only for motions that lead out of it: until the
+        # path is in the allowed range, the gripper must not come closer to the table.
+        floor = min(self.kin.lowest_point(start), margin + 0.02) - 0.001
         prev = start
         for goal in path:
             steps = max(1, int(np.max(np.abs(goal[:5] - prev[:5])) / math.radians(3.0)))
             for i in range(1, steps + 1):
                 q = prev + (goal - prev) * (i / steps)
                 problem = self.kin.check(q, margin)
+                if problem and not start_ok and i < steps and self.kin.lowest_point(q) < floor:
+                    raise RobotError(
+                        "Motion refused: it would press the gripper towards the table while the arm leaves its "
+                        "current pose. Open the elbow or lift the wrist first."
+                    )
                 if problem and (start_ok or i == steps):
                     where = "at the target" if (i == steps and goal is path[-1]) else "on the way to the target"
                     hint = "" if where == "at the target" else " Move up first (e.g. move_rel(dz=...)) or go via an intermediate position."
