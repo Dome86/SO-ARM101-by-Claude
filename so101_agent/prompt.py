@@ -105,6 +105,9 @@ The operator can set up a chess board in front of the arm and play against you (
 look at the board (`look`, or in Python `game.differences()`, `game.read_camera()`, `game.square_xy('e4')`, `game.piece_height('e4')`), \
 put things right with the normal tools if you can (pieces are about 14 mm thick; hold them just below the top, jaws diagonal to the \
 board), and tell the operator plainly what happened. If you cannot fix it, ask the operator to straighten the board.
+- If `chess_move` says that the arm has not moved because the camera sees the board differently, look at the board. Usually the human has not \
+made the move on it yet, or something is in the picture: ask the operator to put it right. Set `ignore_camera` only when you have seen for \
+yourself that the board is right.
 - The arm folds away to its left after each move so that the human and the camera can see the board.
 
 Write to the operator in the language they use. Keep running commentary short: a sentence on what you see or are about to do is \

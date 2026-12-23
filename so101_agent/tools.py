@@ -333,7 +333,8 @@ class Toolbox:
             "Chess: play your move. The move is checked against the rules, then the arm moves the pieces (a captured piece goes "
             "into the box first; castling and en passant are handled), the game state is advanced and the board is compared with "
             "the camera. Returns the new position. Takes 10-30 seconds.",
-            {"type": "object", "properties": {"move": {"type": "string", "description": "Your move in SAN (e.g. Nf3, exd5, O-O, e8=Q) or UCI (e.g. g1f3)."}}, "required": ["move"]},
+            {"type": "object", "properties": {"move": {"type": "string", "description": "Your move in SAN (e.g. Nf3, exd5, O-O, e8=Q) or UCI (e.g. g1f3)."},
+             "ignore_camera": {"type": "boolean", "description": "Play although the camera saw the board differently. Only after chess_move was refused for that and you have looked at the board yourself and found it right."}}, "required": ["move"]},
         )
         async def chess_move(args):
             from .chess_game import ChessError
@@ -342,7 +343,7 @@ class Toolbox:
             if problem:
                 return self._result("chess_move", problem, is_error=True)
             try:
-                out = await self._thread(lambda: self.chess.robot_move(str(args.get("move", ""))))
+                out = await self._thread(lambda: self.chess.robot_move(str(args.get("move", "")), bool(args.get("ignore_camera", False))))
             except (ChessError, RobotError) as e:
                 return self._result("chess_move", f"{type(e).__name__}: {e}", is_error=True)
             except Exception as e:  # noqa: BLE001
@@ -350,6 +351,8 @@ class Toolbox:
             text = f"Played {out['played']}."
             if "camera_check" in out:
                 text += f" Camera check: {out['camera_check']}."
+            if "still_holding" in out:
+                text += f" {out['still_holding']}"
             return self._result("chess_move", text + "\n" + out["position"])
 
         tools = [look, robot_state, move_to, move_joints, gripper, go_pose, pick, approach, grasp, place, run_python, chess_state, chess_move]

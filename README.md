@@ -97,7 +97,7 @@ How a move is made:
    (to about 2 mm), because neither people nor the arm put pieces exactly in the middle. Castling, en passant and captures
    are handled; for a promotion the arm moves the pawn and the app asks you to swap it for the new piece. (When you
    promote by clicking, the app asks which piece; a promotion read by the camera is taken to be a queen.)
-4. **The camera checks** the board against the game. A piece that ended up more than 5 mm off the middle of its square is
+4. **The camera checks** the board against the game, and learns the light anew each time they agree. A piece that ended up more than 5 mm off the middle of its square is
    put down once more. If the board and the game still disagree, Claude is told and looks into it.
 
 ![The simulated board from the camera above it](docs/chess-top-view.jpg)
@@ -109,7 +109,7 @@ The SO-101 is a small arm with thick fingers, so an ordinary chess set does not 
 | | What works | Why |
 |---|---|---|
 | Squares | **30 mm** (playing area 24 × 24 cm) | Smaller leaves no room for the fingers between the pieces; larger no longer fits into the reach of the arm. |
-| Position | Nearest edge of the playing area **12.5 cm** in front of the middle of the base | Closer, the wrist camera collides with the arm; further away, the far rank is out of reach. |
+| Position | Nearest edge of the playing area **12.5 cm** in front of the middle of the base; **13 cm** for a board that is 1.5–3 cm thick | Closer, the wrist camera collides with the arm; further away, the far rank is out of reach. On the real arm the app checks this before a game and names a distance that works. |
 | Pieces | Slim: about **14 mm** thick where they are held, foot up to 18 mm, **24–38 mm** tall | The fingers come down diagonally, across the corners of the square. Pieces with the usual wide feet (20 mm and more on 30 mm squares) leave too little room. |
 | Camera | One camera straight above the board, calibrated, that tells the pieces from the squares and the two colours apart | It reads your move, finds the pieces and checks the result. |
 
@@ -121,17 +121,39 @@ including thinking and cost about one cent.
 
 Limits you should know about:
 
-- On the **two ranks furthest from the robot** the arm cannot reach straight down and has to lean. Pieces are set down
-  less precisely there (up to 12 mm off before the correction); the camera check catches this and the arm puts the piece
-  down again, which costs about 15 s.
+- On the **ranks furthest from the robot** the arm cannot reach straight down and has to lean. It therefore takes and sets
+  down a piece along the same diagonal there; otherwise the piece arrives tilted and tips over the edge of its foot.
+- **Before the arm reaches into the board** it compares the camera picture with the game. If they differ (your move is not
+  made on the board yet, a piece has fallen over, a hand is in the picture) the arm does not move and Claude says why.
 - The arm cannot see what a piece is, only that a square holds a white or a black piece. It relies on the game having
   started from the normal starting position and on every move being reported or recognised.
 - The camera has to look at the board from (nearly) straight above. Seen at an angle the pieces cover the squares
   behind them; a camera that cannot tell the starting position apart is left out of the game, which is then played
   with clicked moves and the arm aiming at the middle of the squares.
+- The board may lie up to 15 mm and 4° beside where the settings say: the camera finds it from the starting position. It
+  was calibrated with the arm, so where it sees the board is where the arm finds it.
 - **Chess on the real arm has not been tried yet.** The same code runs there (`[chess]` in `config.toml`, see
   `config.example.toml`), but real pieces, friction and camera images will need tuning: above all the size of the pieces,
-  the height at which they are held and the light on the board.
+  the height at which they are held and the light on the board. Follow the steps below for the first game.
+
+### First chess game on the real arm
+
+Do the [first start on the real arm](#first-start-on-the-real-arm) before this. Keep a finger on `Esc` (STOP) throughout.
+
+1. **Camera first, with the table clear.** Mount the camera so that it looks straight down on where the board will be, then
+   calibrate it with points at **both heights** (at least 8). With one height only, the arm aims at the middle of the squares.
+2. **Board and pieces.** Squares of 30 mm; pieces about 14 mm thick 8 mm below their top, 24–38 mm tall. The board lies square in
+   front of the base at the distance given above, and the box for captured pieces 20 cm in front of the base and 21.5 cm to the
+   robot's right.
+3. **Configuration page:** tick “Board in place”, enter the measured distance, board thickness, piece thickness and camera, and set the
+   top speed to 40. Heights that differ from the usual ones go under `[chess] heights` in `config.toml`. Save and reconnect.
+4. **Set up the pieces, Motors on, New game.** The robot's pieces stand nearest to the base. Read the note in the Chess panel:
+   - *“a little off its configured place”* – fine, the game allows for it.
+   - *“does not lie where it should”* or *“out of reach”* – move the board as it says and start again.
+   - *“The board camera is not used”* – stop and improve light or camera position. Without the camera nothing checks where the pieces stand.
+5. **First moves.** Let the arm play a pawn move and watch from the side: do the jaws pass the neighbours, is the piece held near its
+   top, does it stand when released? Then let it capture something. Only then play on.
+6. **Hands off the board** from the moment you press “I have moved” until the arm has folded away.
 
 ## Claude access
 
@@ -323,7 +345,7 @@ parking on a simulated servo, the grip on rigid, yielding and lost objects on a 
 STOP, switching the motors off, hot motors and the allowed area (on an ideal stand-in arm), chess (moves, captures,
 castling, moves that fail half-way, recognising the human's move with the camera), and the Configuration page, the
 change between simulation and real arm and the app's own safety checks (with a stand-in for the arm).
-They take about seven minutes.
+They take about twelve minutes.
 
 ## Licence of the robot models
 
