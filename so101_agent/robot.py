@@ -27,6 +27,10 @@ class RobotError(Exception):
     """A motion was refused or failed. The message is meant to be read by the agent."""
 
 
+class Blocked(RobotError):
+    """The arm ran into something (or a motor gave up) and stands where it was stopped."""
+
+
 class Stopped(RobotError):
     """The STOP button was pressed."""
 
@@ -94,6 +98,9 @@ class Robot:
         # shoulder_pan (deg) of the folded poses 'home' and 'rest'. -90 folds the arm to the robot's left,
         # which keeps it off something that lies in front of the base (a chess board).
         self.park_pan = 0.0
+        # TCP height (m) above everything that stands in front of the base (chess pieces), or None if nothing does.
+        # Folding the arm away starts with going straight up to it, whoever asks: the idle timer, "Motors off", Claude.
+        self.clear_height: float | None = None
         self.moving_time = 0.0  # seconds spent moving (for the task summary)
         self.last_motion_end = time.monotonic()
         self.busy = False
@@ -403,6 +410,7 @@ class Robot:
         # folding the arm away is what overheated motors need: these two poses are not refused for the heat
         self._local.hot_ok = name in ("home", "rest")
         try:
+            self._rise_clear(speed)
             cur = self._current_target()
             goal = np.r_[self._pose(name), cur[5]]
             lo, hi = self.kin.limits[:5, 0] + 0.03, self.kin.limits[:5, 1] - 0.03
@@ -412,6 +420,30 @@ class Robot:
         finally:
             self._local.hot_ok = False
         return self.state()
+
+    def _rise_clear(self, speed: float) -> None:
+        """Lift the gripper straight up out of what stands around it, before the arm turns away (see clear_height)."""
+        if self.clear_height is None or self.kin.fk(self._current_target()).x <= 0.10:
+            return
+        self.rise_to(self.clear_height, speed)
+
+    def rise_to(self, z: float, speed: float = 1.0) -> bool:
+        """Go straight up to height z, or as far towards it as the arm can from here. True if z was reached.
+
+        A lift that is refused is tried less high. One that is blocked is not tried again: Blocked is raised.
+        """
+        for part in (1.0, 0.7, 0.4):
+            dz = z - self.kin.fk(self._current_target()).z
+            if dz <= 0.005:
+                return True
+            try:
+                self.move_rel(dz=part * dz, speed=speed)
+                return part == 1.0
+            except (Blocked, Stopped):
+                raise
+            except RobotError:
+                self._require_ready()  # only "out of reach" is worth another try, not hot or switched-off motors
+        return False
 
     def _leave_low_pose(self, cur: np.ndarray, goal: np.ndarray) -> list[np.ndarray]:
         """Waypoints to insert before `goal` when the gripper is close to the table.
@@ -897,7 +929,7 @@ class Robot:
                             lag_since = lag_since or time.monotonic()
                             if time.monotonic() - lag_since > 0.5:
                                 self._hold()
-                                raise RobotError(
+                                raise Blocked(
                                     "Motion aborted: the arm does not follow its commands (blocked by an obstacle, "
                                     "overloaded, or a motor switched off). The arm now holds its current position."
                                 )
@@ -920,7 +952,7 @@ class Robot:
                     # something is in the way: stop pushing against it
                     self._hold()
                     got, want = self.kin.fk(self.joints()), self.kin.fk(goal)
-                    raise RobotError(
+                    raise Blocked(
                         f"The arm was blocked before reaching the target (a joint is {math.degrees(err):.0f} deg off). "
                         f"TCP is at x={got.x:.3f} y={got.y:.3f} z={got.z:.3f} instead of x={want.x:.3f} y={want.y:.3f} z={want.z:.3f}. "
                         "It probably touched an object or the table. The arm holds its current position; look at the cameras before continuing."

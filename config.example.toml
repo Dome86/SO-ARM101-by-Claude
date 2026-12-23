@@ -50,7 +50,7 @@ auto_park_s = 45                 # fold the idle, extended arm back after this m
 # [chess]
 # enabled = true
 # square = 0.030            # size of a square (m); about 30 mm is what the SO-101 can handle
-# x0 = 0.125                # distance from the middle of the base to the nearest edge of the playing area (m)
+# x0 = 0.125                # distance from the middle of the base to the nearest edge of the playing area (m); 0.130 for a board 1.5-3 cm thick
 # y0 = 0.0                  # centre line of the board (0 = straight in front of the base)
 # surface_z = 0.0           # height of the playing surface above the table (thickness of the board)
 # piece_diameter = 0.014    # thickness of the pieces where the gripper holds them, 8 mm below the top

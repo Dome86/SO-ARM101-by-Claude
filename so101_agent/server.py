@@ -202,6 +202,7 @@ class App:
     def apply_scene(self) -> None:
         """With a chess board in front of the base, the arm folds away to its left instead of forwards."""
         self.robot.park_pan = -90.0 if self.chess_available else 0.0
+        self.robot.clear_height = self.chess.clear_height if self.chess_available else None  # and rises above the pieces first
 
     @property
     def chess_available(self) -> bool:
